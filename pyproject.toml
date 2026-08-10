@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "stock-backtester"
-version = "0.1.0"
-description = "A minimal, testable A-share daily data pipeline and backtesting learning project"
+version = "0.2.0"
+description = "A versioned A-share daily warehouse and auditable portfolio backtester"
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }
@@ -15,6 +15,8 @@ dependencies = [
     "pandas>=2.0",
     "pyarrow>=14.0",
     "PyYAML>=6.0",
+    "requests>=2.31",
+    "matplotlib>=3.8",
 ]
 
 [project.optional-dependencies]

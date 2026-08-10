@@ -49,9 +49,7 @@ data:
         ),
     ],
 )
-def test_load_config_rejects_invalid_values(
-    tmp_path: Path, yaml_body: str, message: str
-) -> None:
+def test_load_config_rejects_invalid_values(tmp_path: Path, yaml_body: str, message: str) -> None:
     path = tmp_path / "config.yaml"
     path.write_text(f"data:\n  {yaml_body}\n", encoding="utf-8")
 

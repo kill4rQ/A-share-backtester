@@ -68,6 +68,4 @@ def clean_daily_data(raw: pd.DataFrame) -> pd.DataFrame:
     ordered_columns = CORE_COLUMNS + [
         column for column in OPTIONAL_COLUMNS if column in cleaned.columns
     ]
-    return cleaned.loc[:, ordered_columns].sort_values("date", kind="stable").reset_index(
-        drop=True
-    )
+    return cleaned.loc[:, ordered_columns].sort_values("date", kind="stable").reset_index(drop=True)

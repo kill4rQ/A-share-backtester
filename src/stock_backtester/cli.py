@@ -1,15 +1,51 @@
-"""Command-line entry point for the phase-one data pipeline."""
+"""Command-line entry points for data synchronization and backtesting."""
 
 from __future__ import annotations
 
 import argparse
 import sys
 from collections.abc import Sequence
+from datetime import date
 from pathlib import Path
 
+import pandas as pd
+
+from stock_backtester.backtest import load_processed_data
 from stock_backtester.config import load_config
+from stock_backtester.data.migrations import repair_tencent_sz000_volume_units
 from stock_backtester.data.pipeline import run_download
+from stock_backtester.data.provider import AkShareProvider
+from stock_backtester.data.research import (
+    load_corporate_actions,
+    load_security_status,
+    sync_research_facts,
+)
+from stock_backtester.data.warehouse import SymbolSyncResult, sync_daily_warehouse
 from stock_backtester.exceptions import StockBacktesterError
+from stock_backtester.market_rules import AShareCostModel
+from stock_backtester.portfolio import run_portfolio_backtest
+from stock_backtester.reporting import save_portfolio_backtest
+from stock_backtester.strategies.moving_average import double_moving_average_target_weights
+
+
+def _date_argument(value: str) -> date:
+    try:
+        return date.fromisoformat(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("日期必须是有效的 YYYY-MM-DD") from exc
+
+
+def _years_before(value: date, years: int) -> date:
+    try:
+        return value.replace(year=value.year - years)
+    except ValueError:
+        return value.replace(year=value.year - years, day=28)
+
+
+def _sync_progress(completed: int, total: int, result: SymbolSyncResult) -> None:
+    if completed == total or completed % 25 == 0 or result.status == "failed":
+        detail = f"：{result.error}" if result.error else ""
+        print(f"[{completed}/{total}] {result.symbol} {result.status}{detail}", flush=True)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -25,22 +61,341 @@ def build_parser() -> argparse.ArgumentParser:
         default=Path("config.yaml"),
         help="配置文件路径（默认：config.yaml）",
     )
+
+    sync = subparsers.add_parser(
+        "sync-daily",
+        help="全量或增量同步 A 股日线仓库",
+    )
+    sync.add_argument("--output-dir", type=Path, default=Path("data"), help="数据仓库根目录")
+    sync.add_argument("--start-date", type=_date_argument, help="起始日；不填则按 --years 计算")
+    sync.add_argument("--end-date", type=_date_argument, help="结束日；默认今天")
+    sync.add_argument("--years", type=int, default=10, help="默认回溯年数（默认 10）")
+    sync.add_argument(
+        "--adjust",
+        choices=("none", "qfq", "hfq"),
+        default="qfq",
+        help="复权方式（默认 qfq）",
+    )
+    sync.add_argument("--symbols", nargs="+", help="可选股票代码；不填则同步全部股票")
+    sync.add_argument(
+        "--status",
+        action="append",
+        choices=("listed", "delisted"),
+        dest="statuses",
+        help="只同步指定状态，可重复传入；默认同步全部",
+    )
+    sync.add_argument(
+        "--include-delisted",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="尽力包含沪深退市股（默认开启）",
+    )
+    sync.add_argument("--workers", type=int, default=4, help="并发下载数（默认 4）")
+    sync.add_argument("--retries", type=int, default=2, help="单股失败重试次数（默认 2）")
+    sync.add_argument(
+        "--request-timeout",
+        type=float,
+        default=15.0,
+        help="东财单请求超时秒数（默认 15）",
+    )
+    sync.add_argument(
+        "--sina-fallback",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="东财失败后是否启用新浪备用源（默认开启）",
+    )
+    sync.add_argument(
+        "--tencent-fallback",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="东财失败后是否优先启用有超时的腾讯备用源（默认开启）",
+    )
+    sync.add_argument(
+        "--adopt-existing-coverage",
+        action="store_true",
+        help="仅在已确认现有 raw 来自同一请求范围时，初始化覆盖元数据",
+    )
+
+    research = subparsers.add_parser(
+        "sync-research",
+        help="构建复权因子、公司行为、历史证券状态及指数快照",
+    )
+    research.add_argument("--output-dir", type=Path, default=Path("data"), help="数据仓库根目录")
+    research.add_argument("--start-date", type=_date_argument, help="事实起始日；默认回溯十年")
+    research.add_argument("--end-date", type=_date_argument, help="事实结束日；默认今天")
+    research.add_argument("--years", type=int, default=10, help="默认回溯年数（默认 10）")
+    research.add_argument(
+        "--index-codes",
+        nargs="+",
+        default=["000300", "000905", "000852"],
+        help="需要保存当前点时快照的中证指数代码",
+    )
+
+    repair_volume = subparsers.add_parser(
+        "repair-tencent-volume",
+        help="迁移旧腾讯适配器的深市 000 股票成交量单位",
+    )
+    repair_volume.add_argument(
+        "--output-dir", type=Path, default=Path("data"), help="数据仓库根目录"
+    )
+
+    backtest = subparsers.add_parser(
+        "backtest-ma",
+        help="对一份已清洗 Parquet 运行双均线回测",
+    )
+    backtest.add_argument("--data", type=Path, required=True, help="processed Parquet 路径")
+    backtest.add_argument("--short-window", type=int, default=20, help="短期均线（默认 20）")
+    backtest.add_argument("--long-window", type=int, default=60, help="长期均线（默认 60）")
+    backtest.add_argument(
+        "--initial-cash",
+        type=float,
+        default=100_000.0,
+        help="初始资金（默认 100000）",
+    )
+    backtest.add_argument(
+        "--commission-rate",
+        type=float,
+        default=0.0003,
+        help="单边佣金率（默认 0.0003）",
+    )
+    backtest.add_argument(
+        "--minimum-commission",
+        type=float,
+        default=5.0,
+        help="每笔最低佣金（默认 5）",
+    )
+    backtest.add_argument("--lot-size", type=int, default=100, help="每手股数（默认 100）")
+    backtest.add_argument(
+        "--slippage-bps",
+        type=float,
+        default=5.0,
+        help="单边滑点基点（默认 5bp）",
+    )
+    backtest.add_argument("--start-date", type=_date_argument, help="可选起始日 YYYY-MM-DD")
+    backtest.add_argument("--end-date", type=_date_argument, help="可选结束日 YYYY-MM-DD")
+    backtest.add_argument(
+        "--output-root",
+        type=Path,
+        default=Path("backtests"),
+        help="回测结果根目录（默认 backtests）",
+    )
+    backtest.add_argument(
+        "--data-manifest",
+        type=Path,
+        help="可选数据 manifest；默认按 adjusted/unadjusted 价格口径自动选择",
+    )
+    backtest.add_argument("--benchmark-data", type=Path, help="可选基准 Parquet 文件")
+    backtest.add_argument(
+        "--trading-calendar",
+        type=Path,
+        default=Path("data/metadata/trading_calendar.parquet"),
+        help="交易日历 Parquet（存在时自动使用）",
+    )
+    backtest.add_argument(
+        "--price-mode",
+        choices=("adjusted", "unadjusted"),
+        default="adjusted",
+        help="价格口径；只有 unadjusted 会叠加分红送转和退市结算",
+    )
+    backtest.add_argument(
+        "--research-root",
+        type=Path,
+        default=Path("data"),
+        help="公司行为和历史证券状态根目录（默认 data）",
+    )
+    backtest.add_argument(
+        "--use-research-facts",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="使用已存在的历史证券状态；不复权模式下必须存在公司行为事实",
+    )
+    backtest.add_argument(
+        "--delisting-policy",
+        choices=("strict", "zero", "recovery"),
+        default="strict",
+        help="未解决退市事件的处理；默认 strict 拒绝猜测",
+    )
+    backtest.add_argument(
+        "--delisting-recovery-rate",
+        type=float,
+        default=0.0,
+        help="recovery 模式的默认回收率（0 到 1）",
+    )
     return parser
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
-        config = load_config(args.config)
-        artifacts = run_download(config)
+        if args.command == "download":
+            config = load_config(args.config)
+            artifacts = run_download(config)
+            for item in artifacts:
+                warning_count = len(item.validation.warnings)
+                print(f"{item.symbol}: 已保存 {item.clean_parquet} （校验警告 {warning_count} 条）")
+            return 0
+
+        if args.command == "sync-daily":
+            end_date = args.end_date or date.today()
+            if args.years <= 0:
+                raise StockBacktesterError("--years 必须大于零")
+            start_date = args.start_date or _years_before(end_date, args.years)
+            sync_result = sync_daily_warehouse(
+                args.output_dir,
+                start_date=start_date,
+                end_date=end_date,
+                adjust=args.adjust,
+                symbols=args.symbols,
+                statuses=args.statuses,
+                include_delisted=args.include_delisted,
+                workers=args.workers,
+                retries=args.retries,
+                adopt_existing_coverage=args.adopt_existing_coverage,
+                provider_factory=lambda: AkShareProvider(
+                    args.request_timeout,
+                    use_sina_fallback=args.sina_fallback,
+                    use_tencent_fallback=args.tencent_fallback,
+                ),
+                progress=_sync_progress,
+            )
+            print(f"数据版本：{sync_result.dataset_version}")
+            print(
+                f"请求 {sync_result.requested} 只，下载 {sync_result.succeeded} 只，"
+                f"复用 {sync_result.reused} 只，失败 {sync_result.failed} 只"
+            )
+            print(f"Manifest：{sync_result.manifest_path}")
+            print(f"校验/失败清单：{sync_result.validation_path}")
+            return 0 if sync_result.failed == 0 else 2
+
+        if args.command == "sync-research":
+            end_date = args.end_date or date.today()
+            if args.years <= 0:
+                raise StockBacktesterError("--years 必须大于零")
+            start_date = args.start_date or _years_before(end_date, args.years)
+            result = sync_research_facts(
+                args.output_dir,
+                start_date=start_date,
+                end_date=end_date,
+                index_codes=args.index_codes,
+                progress=lambda message: print(message, flush=True),
+            )
+            print(f"研究事实 Manifest：{result.manifest_path}")
+            print(
+                f"复权因子 {result.adjustment_rows:,} 行，现金分红 {result.dividend_rows:,} 行，"
+                f"送转 {result.split_rows:,} 行，退市事件 {result.delisting_rows:,} 行，"
+                f"证券状态 {result.status_rows:,} 行，指数成分 {result.index_rows:,} 行"
+            )
+            return 0
+
+        if args.command == "repair-tencent-volume":
+            result = repair_tencent_sz000_volume_units(args.output_dir)
+            print(
+                f"扫描 {result.scanned} 个旧接口文件，修复 {result.repaired} 个，"
+                f"已正确 {result.skipped} 个"
+            )
+            print(f"迁移报告：{result.report_path}")
+            return 0
+
+        data = load_processed_data(args.data)
+        data["date"] = pd.to_datetime(data["date"], errors="coerce")
+        if args.start_date is not None:
+            data = data[data["date"].dt.date >= args.start_date]
+        if args.end_date is not None:
+            data = data[data["date"].dt.date <= args.end_date]
+        targets = double_moving_average_target_weights(
+            data,
+            short_window=args.short_window,
+            long_window=args.long_window,
+        )
+        cost_model = AShareCostModel(
+            commission_rate=args.commission_rate,
+            minimum_commission=args.minimum_commission,
+            slippage_bps=args.slippage_bps,
+        )
+        trading_calendar: pd.Series | None = None
+        if args.trading_calendar.is_file():
+            calendar_data = pd.read_parquet(args.trading_calendar)
+            if "date" not in calendar_data.columns:
+                raise StockBacktesterError("交易日历 Parquet 缺少 date 字段")
+            trading_calendar = calendar_data["date"]
+        corporate_actions: pd.DataFrame | None = None
+        security_status: pd.DataFrame | None = None
+        research_manifest: Path | None = None
+        if args.use_research_facts:
+            status_path = args.research_root / "security_status/history.parquet"
+            if status_path.is_file():
+                security_status = load_security_status(args.research_root)
+            if args.price_mode == "unadjusted":
+                corporate_actions = load_corporate_actions(args.research_root)
+                if corporate_actions.empty:
+                    raise StockBacktesterError("不复权回测缺少公司行为事实，请先运行 sync-research")
+            candidate_manifest = args.research_root / "metadata/research_manifest.json"
+            if candidate_manifest.is_file():
+                research_manifest = candidate_manifest
+        elif args.price_mode == "unadjusted":
+            raise StockBacktesterError("不复权回测不能关闭研究事实，否则会漏算公司行为")
+        result = run_portfolio_backtest(
+            data,
+            targets,
+            initial_cash=args.initial_cash,
+            lot_size=args.lot_size,
+            cost_model=cost_model,
+            trading_calendar=trading_calendar,
+            corporate_actions=corporate_actions,
+            security_status=security_status,
+            delisting_policy=args.delisting_policy,
+            delisting_recovery_rate=args.delisting_recovery_rate,
+        )
+        benchmark: pd.Series | None = None
+        if args.benchmark_data is not None:
+            benchmark_data = load_processed_data(args.benchmark_data)
+            benchmark_data["date"] = pd.to_datetime(benchmark_data["date"], errors="coerce")
+            benchmark = benchmark_data.sort_values("date").set_index("date")["close"]
+        elif data["symbol"].nunique() == 1:
+            benchmark = data.sort_values("date").set_index("date")["close"]
+        data_manifest = args.data_manifest
+        if data_manifest is None:
+            data_manifest = (
+                args.research_root / "metadata/manifests/daily_adjust=none.json"
+                if args.price_mode == "unadjusted"
+                else args.research_root / "metadata/manifest.json"
+            )
+        run_dir = save_portfolio_backtest(
+            result,
+            strategy_name="double-moving-average",
+            strategy_parameters={
+                "short_window": args.short_window,
+                "long_window": args.long_window,
+                "initial_cash": args.initial_cash,
+                "lot_size": args.lot_size,
+                "trading_calendar": (
+                    str(args.trading_calendar.resolve()) if trading_calendar is not None else None
+                ),
+                "price_mode": args.price_mode,
+                "delisting_policy": args.delisting_policy,
+                "delisting_recovery_rate": args.delisting_recovery_rate,
+            },
+            cost_model=cost_model,
+            output_root=args.output_root,
+            data_manifest=data_manifest,
+            research_manifest=research_manifest,
+            benchmark=benchmark,
+        )
     except StockBacktesterError as exc:
         print(f"错误：{exc}", file=sys.stderr)
         return 1
 
-    for item in artifacts:
-        warning_count = len(item.validation.warnings)
-        print(
-            f"{item.symbol}: 已保存 {item.clean_parquet} "
-            f"（校验警告 {warning_count} 条）"
-        )
+    print(f"区间：{result.start_date} 至 {result.end_date}")
+    print(f"初始资金：{result.initial_cash:,.2f}")
+    print(f"期末权益：{result.final_equity:,.2f}")
+    print(f"策略总收益：{result.total_return:.2%}")
+    print(f"策略年化收益：{result.annualized_return:.2%}")
+    print(f"年化波动率：{result.annualized_volatility:.2%}")
+    print(f"夏普比率（无风险利率按 0）：{result.sharpe_ratio:.3f}")
+    print(f"最大回撤：{result.max_drawdown:.2%}")
+    print(f"成交笔数：{result.trade_count}")
+    print(f"被拒订单：{result.rejected_order_count}")
+    print(f"显式费用：{result.total_explicit_fees:,.2f}")
+    print(f"滑点成本：{result.total_slippage_cost:,.2f}")
+    print(f"结果目录：{run_dir}")
     return 0

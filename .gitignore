@@ -17,6 +17,7 @@ config.local.yaml
 
 # Generated market data and logs
 /data/
+/backtests/
 *.log
 logs/
 

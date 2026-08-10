@@ -19,3 +19,7 @@ class DataSchemaError(StockBacktesterError):
 
 class DataValidationError(StockBacktesterError):
     """Raised when cleaned data contains validation errors."""
+
+
+class BacktestError(StockBacktesterError):
+    """Raised when a backtest cannot run with the supplied data or parameters."""

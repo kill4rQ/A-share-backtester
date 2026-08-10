@@ -124,9 +124,7 @@ def download_symbol(
     if not report.is_valid:
         _write_json(metadata_path, metadata)
         codes = ", ".join(issue.code for issue in report.errors)
-        raise DataValidationError(
-            f"{symbol} 数据校验失败（{codes}）；原始数据和校验元数据已保存"
-        )
+        raise DataValidationError(f"{symbol} 数据校验失败（{codes}）；原始数据和校验元数据已保存")
 
     cleaned.to_parquet(clean_path, index=False, engine="pyarrow")
     artifacts = metadata["artifacts"]
@@ -147,6 +145,4 @@ def run_download(
 
     actual_provider = provider or AkShareProvider()
     clock = now or (lambda: datetime.now(UTC))
-    return [
-        download_symbol(config, symbol, actual_provider, clock) for symbol in config.symbols
-    ]
+    return [download_symbol(config, symbol, actual_provider, clock) for symbol in config.symbols]

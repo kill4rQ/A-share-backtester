@@ -159,9 +159,7 @@ def validate_daily_data(
         )
 
     complete_prices = data[PRICE_COLUMNS].notna().all(axis=1)
-    invalid_high = complete_prices & (
-        data["high"] < data[["open", "close", "low"]].max(axis=1)
-    )
+    invalid_high = complete_prices & (data["high"] < data[["open", "close", "low"]].max(axis=1))
     if invalid_high.any():
         issues.append(
             ValidationIssue(
@@ -172,9 +170,7 @@ def validate_daily_data(
             )
         )
 
-    invalid_low = complete_prices & (
-        data["low"] > data[["open", "close", "high"]].min(axis=1)
-    )
+    invalid_low = complete_prices & (data["low"] > data[["open", "close", "high"]].min(axis=1))
     if invalid_low.any():
         issues.append(
             ValidationIssue(

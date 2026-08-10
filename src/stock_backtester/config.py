@@ -45,7 +45,7 @@ def _parse_symbols(value: Any) -> tuple[str, ...]:
     symbols: list[str] = []
     for symbol in value:
         if not isinstance(symbol, str):
-            raise ConfigError("股票代码必须写成带引号的六位字符串，例如 \"000001\"")
+            raise ConfigError('股票代码必须写成带引号的六位字符串，例如 "000001"')
         normalized = symbol.strip()
         if not SYMBOL_PATTERN.fullmatch(normalized):
             raise ConfigError(f"无效股票代码 {symbol!r}：应为六位数字")
