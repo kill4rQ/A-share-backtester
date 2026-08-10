@@ -1,0 +1,13 @@
+# 股票代码必须加引号，否则 YAML 可能把前导 0 丢掉。
+data:
+  symbols:
+    - "000001"
+    - "600519"
+  start_date: "2020-01-01"
+  end_date: "2024-12-31"
+
+  # none: 不复权；qfq: 前复权；hfq: 后复权
+  adjust: qfq
+
+  # 相对路径以配置文件所在目录为基准。
+  output_dir: data
