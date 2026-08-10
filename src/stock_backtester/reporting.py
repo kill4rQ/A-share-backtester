@@ -128,9 +128,12 @@ def save_portfolio_backtest(
     data_manifest: str | Path | None = None,
     research_manifest: str | Path | None = None,
     benchmark: pd.Series | None = None,
+    factor_daily: pd.DataFrame | None = None,
+    factor_summary: dict[str, object] | None = None,
+    factor_values: pd.DataFrame | None = None,
     now: datetime | None = None,
 ) -> Path:
-    """Save daily accounting, orders, trades, positions, metadata, and a PNG chart."""
+    """Save accounting, execution, optional factor diagnostics, and a PNG chart."""
 
     safe_name = _safe_strategy_name(strategy_name)
     timestamp = (now or datetime.now(UTC)).astimezone(UTC)
@@ -198,6 +201,7 @@ def save_portfolio_backtest(
         "total_explicit_fees": result.total_explicit_fees,
         "total_slippage_cost": result.total_slippage_cost,
         "benchmark_total_return": benchmark_total_return,
+        "factor": factor_summary,
     }
     _write_json(run_dir / "config.json", config)
     _write_json(run_dir / "summary.json", summary)
@@ -209,5 +213,10 @@ def save_portfolio_backtest(
         run_dir / "corporate_actions.csv", index=False, encoding="utf-8-sig"
     )
     result.positions.to_parquet(run_dir / "positions.parquet", index=False, compression="zstd")
+    if factor_daily is not None:
+        factor_daily.to_parquet(run_dir / "factor_daily.parquet", index=False, compression="zstd")
+        factor_daily.to_csv(run_dir / "factor_daily.csv", index=False, encoding="utf-8-sig")
+    if factor_values is not None:
+        factor_values.to_parquet(run_dir / "factor_values.parquet", index=False, compression="zstd")
     _plot_equity(daily_to_save, run_dir / "equity_curve.png", benchmark)
     return run_dir

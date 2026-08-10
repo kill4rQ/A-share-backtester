@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 
 import pandas as pd
@@ -44,6 +45,58 @@ def load_processed_data(path: str | Path) -> pd.DataFrame:
         return pd.read_parquet(parquet_path)
     except Exception as exc:
         raise BacktestError(f"读取 Parquet 失败：{exc}") from exc
+
+
+def load_processed_date_range(
+    path: str | Path,
+    *,
+    start_date: date,
+    end_date: date,
+    columns: Sequence[str] | None = None,
+    warmup_calendar_days: int = 0,
+) -> pd.DataFrame:
+    """Read only relevant annual partitions and trim them to a date range."""
+
+    if start_date > end_date:
+        raise BacktestError("数据开始日期不能晚于结束日期")
+    if warmup_calendar_days < 0:
+        raise BacktestError("预热天数不能为负数")
+    dataset_path = Path(path).expanduser().resolve()
+    if not dataset_path.exists():
+        raise BacktestError(f"找不到回测数据：{dataset_path}")
+    lower_bound = start_date - timedelta(days=warmup_calendar_days)
+    try:
+        if dataset_path.is_file():
+            data = pd.read_parquet(dataset_path, columns=columns)
+        else:
+            annual = sorted(dataset_path.glob("year=*/data.parquet"))
+            if annual:
+                selected = [
+                    item
+                    for item in annual
+                    if lower_bound.year
+                    <= int(item.parent.name.removeprefix("year="))
+                    <= end_date.year
+                ]
+                if not selected:
+                    raise BacktestError("指定日期范围没有对应的年度 Parquet")
+                data = pd.concat(
+                    [pd.read_parquet(item, columns=columns) for item in selected],
+                    ignore_index=True,
+                )
+            else:
+                data = pd.read_parquet(dataset_path, columns=columns)
+    except BacktestError:
+        raise
+    except Exception as exc:
+        raise BacktestError(f"读取年度 Parquet 失败：{exc}") from exc
+    if "date" not in data.columns:
+        raise BacktestError("回测数据缺少 date 字段")
+    dates = pd.to_datetime(data["date"], errors="coerce")
+    data = data[(dates.dt.date >= lower_bound) & (dates.dt.date <= end_date)].copy()
+    if data.empty:
+        raise BacktestError("指定日期范围内没有数据")
+    return data.reset_index(drop=True)
 
 
 def _prepare_data(

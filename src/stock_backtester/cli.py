@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import gc
 import sys
 from collections.abc import Sequence
 from datetime import date
@@ -10,7 +11,7 @@ from pathlib import Path
 
 import pandas as pd
 
-from stock_backtester.backtest import load_processed_data
+from stock_backtester.backtest import load_processed_data, load_processed_date_range
 from stock_backtester.config import load_config
 from stock_backtester.data.migrations import repair_tencent_sz000_volume_units
 from stock_backtester.data.pipeline import run_download
@@ -25,6 +26,13 @@ from stock_backtester.exceptions import StockBacktesterError
 from stock_backtester.market_rules import AShareCostModel
 from stock_backtester.portfolio import run_portfolio_backtest
 from stock_backtester.reporting import save_portfolio_backtest
+from stock_backtester.strategies.alpha101 import (
+    alpha001_scores,
+    alpha001_target_weights,
+    apply_point_in_time_eligibility,
+    equal_weight_universe_benchmark,
+    evaluate_alpha001,
+)
 from stock_backtester.strategies.moving_average import double_moving_average_target_weights
 
 
@@ -221,6 +229,51 @@ def build_parser() -> argparse.ArgumentParser:
         default=0.0,
         help="recovery 模式的默认回收率（0 到 1）",
     )
+
+    alpha001 = subparsers.add_parser(
+        "backtest-alpha001",
+        help="运行 Alpha101 Alpha#1 的全市场只做多横截面回测",
+    )
+    alpha001.add_argument(
+        "--adjusted-data",
+        type=Path,
+        default=Path("data/processed/daily/adjust=qfq"),
+        help="用于计算信号的前复权年度数据目录",
+    )
+    alpha001.add_argument(
+        "--unadjusted-data",
+        type=Path,
+        default=Path("data/processed/daily_unadjusted"),
+        help="用于真实撮合的不复权年度数据目录",
+    )
+    alpha001.add_argument("--start-date", type=_date_argument, required=True)
+    alpha001.add_argument("--end-date", type=_date_argument, required=True)
+    alpha001.add_argument(
+        "--top-fraction", type=float, default=0.10, help="每日最高分持仓比例（默认 0.10）"
+    )
+    alpha001.add_argument(
+        "--minimum-universe", type=int, default=100, help="最小有效横截面股票数（默认 100）"
+    )
+    alpha001.add_argument(
+        "--initial-cash", type=float, default=100_000_000.0, help="初始资金（默认一亿元）"
+    )
+    alpha001.add_argument("--commission-rate", type=float, default=0.0003)
+    alpha001.add_argument("--minimum-commission", type=float, default=5.0)
+    alpha001.add_argument("--lot-size", type=int, default=100)
+    alpha001.add_argument("--slippage-bps", type=float, default=5.0)
+    alpha001.add_argument(
+        "--delisting-policy",
+        choices=("strict", "zero", "recovery"),
+        default="strict",
+    )
+    alpha001.add_argument("--delisting-recovery-rate", type=float, default=0.0)
+    alpha001.add_argument("--research-root", type=Path, default=Path("data"))
+    alpha001.add_argument(
+        "--trading-calendar",
+        type=Path,
+        default=Path("data/metadata/trading_calendar.parquet"),
+    )
+    alpha001.add_argument("--output-root", type=Path, default=Path("backtests"))
     return parser
 
 
@@ -296,91 +349,198 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f"迁移报告：{result.report_path}")
             return 0
 
-        data = load_processed_data(args.data)
-        data["date"] = pd.to_datetime(data["date"], errors="coerce")
-        if args.start_date is not None:
-            data = data[data["date"].dt.date >= args.start_date]
-        if args.end_date is not None:
-            data = data[data["date"].dt.date <= args.end_date]
-        targets = double_moving_average_target_weights(
-            data,
-            short_window=args.short_window,
-            long_window=args.long_window,
-        )
-        cost_model = AShareCostModel(
-            commission_rate=args.commission_rate,
-            minimum_commission=args.minimum_commission,
-            slippage_bps=args.slippage_bps,
-        )
-        trading_calendar: pd.Series | None = None
-        if args.trading_calendar.is_file():
+        if args.command == "backtest-alpha001":
+            adjusted = load_processed_date_range(
+                args.adjusted_data,
+                start_date=args.start_date,
+                end_date=args.end_date,
+                columns=["date", "symbol", "close"],
+                warmup_calendar_days=60,
+            )
+            status = load_security_status(args.research_root)
+            scores = alpha001_scores(adjusted)
+            scores = scores[
+                (scores["date"].dt.date >= args.start_date)
+                & (scores["date"].dt.date <= args.end_date)
+            ].reset_index(drop=True)
+            scores = apply_point_in_time_eligibility(scores, status)
+            targets = alpha001_target_weights(
+                scores,
+                top_fraction=args.top_fraction,
+                minimum_universe=args.minimum_universe,
+            )
+            evaluation = evaluate_alpha001(
+                scores,
+                adjusted,
+                quantile_fraction=args.top_fraction,
+            )
+            benchmark = equal_weight_universe_benchmark(evaluation)
+            selected_values = targets.merge(
+                scores[["date", "symbol", "alpha001_raw", "alpha001"]],
+                on=["date", "symbol"],
+                how="left",
+            )
+            del adjusted, scores
+            gc.collect()
+
+            market = load_processed_date_range(
+                args.unadjusted_data,
+                start_date=args.start_date,
+                end_date=args.end_date,
+                columns=[
+                    "date",
+                    "symbol",
+                    "open",
+                    "high",
+                    "low",
+                    "close",
+                    "volume",
+                    "amount",
+                ],
+            )
             calendar_data = pd.read_parquet(args.trading_calendar)
             if "date" not in calendar_data.columns:
                 raise StockBacktesterError("交易日历 Parquet 缺少 date 字段")
-            trading_calendar = calendar_data["date"]
-        corporate_actions: pd.DataFrame | None = None
-        security_status: pd.DataFrame | None = None
-        research_manifest: Path | None = None
-        if args.use_research_facts:
-            status_path = args.research_root / "security_status/history.parquet"
-            if status_path.is_file():
-                security_status = load_security_status(args.research_root)
-            if args.price_mode == "unadjusted":
-                corporate_actions = load_corporate_actions(args.research_root)
-                if corporate_actions.empty:
-                    raise StockBacktesterError("不复权回测缺少公司行为事实，请先运行 sync-research")
-            candidate_manifest = args.research_root / "metadata/research_manifest.json"
-            if candidate_manifest.is_file():
-                research_manifest = candidate_manifest
-        elif args.price_mode == "unadjusted":
-            raise StockBacktesterError("不复权回测不能关闭研究事实，否则会漏算公司行为")
-        result = run_portfolio_backtest(
-            data,
-            targets,
-            initial_cash=args.initial_cash,
-            lot_size=args.lot_size,
-            cost_model=cost_model,
-            trading_calendar=trading_calendar,
-            corporate_actions=corporate_actions,
-            security_status=security_status,
-            delisting_policy=args.delisting_policy,
-            delisting_recovery_rate=args.delisting_recovery_rate,
-        )
-        benchmark: pd.Series | None = None
-        if args.benchmark_data is not None:
-            benchmark_data = load_processed_data(args.benchmark_data)
-            benchmark_data["date"] = pd.to_datetime(benchmark_data["date"], errors="coerce")
-            benchmark = benchmark_data.sort_values("date").set_index("date")["close"]
-        elif data["symbol"].nunique() == 1:
-            benchmark = data.sort_values("date").set_index("date")["close"]
-        data_manifest = args.data_manifest
-        if data_manifest is None:
-            data_manifest = (
-                args.research_root / "metadata/manifests/daily_adjust=none.json"
-                if args.price_mode == "unadjusted"
-                else args.research_root / "metadata/manifest.json"
+            cost_model = AShareCostModel(
+                commission_rate=args.commission_rate,
+                minimum_commission=args.minimum_commission,
+                slippage_bps=args.slippage_bps,
             )
-        run_dir = save_portfolio_backtest(
-            result,
-            strategy_name="double-moving-average",
-            strategy_parameters={
-                "short_window": args.short_window,
-                "long_window": args.long_window,
-                "initial_cash": args.initial_cash,
-                "lot_size": args.lot_size,
-                "trading_calendar": (
-                    str(args.trading_calendar.resolve()) if trading_calendar is not None else None
-                ),
-                "price_mode": args.price_mode,
-                "delisting_policy": args.delisting_policy,
-                "delisting_recovery_rate": args.delisting_recovery_rate,
-            },
-            cost_model=cost_model,
-            output_root=args.output_root,
-            data_manifest=data_manifest,
-            research_manifest=research_manifest,
-            benchmark=benchmark,
-        )
+            result = run_portfolio_backtest(
+                market,
+                targets,
+                initial_cash=args.initial_cash,
+                lot_size=args.lot_size,
+                cost_model=cost_model,
+                trading_calendar=calendar_data["date"],
+                corporate_actions=load_corporate_actions(args.research_root),
+                security_status=status,
+                delisting_policy=args.delisting_policy,
+                delisting_recovery_rate=args.delisting_recovery_rate,
+            )
+            run_dir = save_portfolio_backtest(
+                result,
+                strategy_name="alpha101-alpha001-long-top-quantile",
+                strategy_parameters={
+                    "paper_formula": (
+                        "rank(Ts_ArgMax(SignedPower((returns < 0 ? "
+                        "stddev(returns,20) : close),2),5))-0.5"
+                    ),
+                    "portfolio_mapping": "long-only top fraction, daily equal weight",
+                    "top_fraction": args.top_fraction,
+                    "minimum_universe": args.minimum_universe,
+                    "start_date": args.start_date,
+                    "end_date": args.end_date,
+                    "initial_cash": args.initial_cash,
+                    "price_mode": "qfq signal, unadjusted execution",
+                    "delisting_policy": args.delisting_policy,
+                    "delisting_recovery_rate": args.delisting_recovery_rate,
+                },
+                cost_model=cost_model,
+                output_root=args.output_root,
+                data_manifest=args.research_root / "metadata/manifests/daily_adjust=none.json",
+                research_manifest=args.research_root / "metadata/research_manifest.json",
+                benchmark=benchmark,
+                factor_daily=evaluation.daily,
+                factor_summary=evaluation.summary,
+                factor_values=selected_values,
+            )
+            print(f"Alpha#1 平均 Spearman IC：{evaluation.summary['mean_spearman_ic']:.6f}")
+            print(f"Alpha#1 年化 ICIR：{evaluation.summary['annualized_icir']:.3f}")
+            print(
+                "Alpha#1 日均最高组减最低组次日收益："
+                f"{evaluation.summary['mean_daily_long_short_spread']:.4%}"
+            )
+        else:
+            data = load_processed_data(args.data)
+            data["date"] = pd.to_datetime(data["date"], errors="coerce")
+            if args.start_date is not None:
+                data = data[data["date"].dt.date >= args.start_date]
+            if args.end_date is not None:
+                data = data[data["date"].dt.date <= args.end_date]
+            targets = double_moving_average_target_weights(
+                data,
+                short_window=args.short_window,
+                long_window=args.long_window,
+            )
+            cost_model = AShareCostModel(
+                commission_rate=args.commission_rate,
+                minimum_commission=args.minimum_commission,
+                slippage_bps=args.slippage_bps,
+            )
+            trading_calendar: pd.Series | None = None
+            if args.trading_calendar.is_file():
+                calendar_data = pd.read_parquet(args.trading_calendar)
+                if "date" not in calendar_data.columns:
+                    raise StockBacktesterError("交易日历 Parquet 缺少 date 字段")
+                trading_calendar = calendar_data["date"]
+            corporate_actions: pd.DataFrame | None = None
+            security_status: pd.DataFrame | None = None
+            research_manifest: Path | None = None
+            if args.use_research_facts:
+                status_path = args.research_root / "security_status/history.parquet"
+                if status_path.is_file():
+                    security_status = load_security_status(args.research_root)
+                if args.price_mode == "unadjusted":
+                    corporate_actions = load_corporate_actions(args.research_root)
+                    if corporate_actions.empty:
+                        raise StockBacktesterError(
+                            "不复权回测缺少公司行为事实，请先运行 sync-research"
+                        )
+                candidate_manifest = args.research_root / "metadata/research_manifest.json"
+                if candidate_manifest.is_file():
+                    research_manifest = candidate_manifest
+            elif args.price_mode == "unadjusted":
+                raise StockBacktesterError("不复权回测不能关闭研究事实，否则会漏算公司行为")
+            result = run_portfolio_backtest(
+                data,
+                targets,
+                initial_cash=args.initial_cash,
+                lot_size=args.lot_size,
+                cost_model=cost_model,
+                trading_calendar=trading_calendar,
+                corporate_actions=corporate_actions,
+                security_status=security_status,
+                delisting_policy=args.delisting_policy,
+                delisting_recovery_rate=args.delisting_recovery_rate,
+            )
+            benchmark: pd.Series | None = None
+            if args.benchmark_data is not None:
+                benchmark_data = load_processed_data(args.benchmark_data)
+                benchmark_data["date"] = pd.to_datetime(benchmark_data["date"], errors="coerce")
+                benchmark = benchmark_data.sort_values("date").set_index("date")["close"]
+            elif data["symbol"].nunique() == 1:
+                benchmark = data.sort_values("date").set_index("date")["close"]
+            data_manifest = args.data_manifest
+            if data_manifest is None:
+                data_manifest = (
+                    args.research_root / "metadata/manifests/daily_adjust=none.json"
+                    if args.price_mode == "unadjusted"
+                    else args.research_root / "metadata/manifest.json"
+                )
+            run_dir = save_portfolio_backtest(
+                result,
+                strategy_name="double-moving-average",
+                strategy_parameters={
+                    "short_window": args.short_window,
+                    "long_window": args.long_window,
+                    "initial_cash": args.initial_cash,
+                    "lot_size": args.lot_size,
+                    "trading_calendar": (
+                        str(args.trading_calendar.resolve())
+                        if trading_calendar is not None
+                        else None
+                    ),
+                    "price_mode": args.price_mode,
+                    "delisting_policy": args.delisting_policy,
+                    "delisting_recovery_rate": args.delisting_recovery_rate,
+                },
+                cost_model=cost_model,
+                output_root=args.output_root,
+                data_manifest=data_manifest,
+                research_manifest=research_manifest,
+                benchmark=benchmark,
+            )
     except StockBacktesterError as exc:
         print(f"错误：{exc}", file=sys.stderr)
         return 1

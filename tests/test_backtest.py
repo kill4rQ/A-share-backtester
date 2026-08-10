@@ -5,7 +5,7 @@ from datetime import date
 import pandas as pd
 import pytest
 
-from stock_backtester.backtest import run_double_moving_average_backtest
+from stock_backtester.backtest import load_processed_date_range, run_double_moving_average_backtest
 from stock_backtester.exceptions import BacktestError
 from stock_backtester.strategies.moving_average import (
     double_moving_average_signals,
@@ -83,3 +83,26 @@ def test_backtest_rejects_multiple_symbols() -> None:
 
     with pytest.raises(BacktestError, match="一只股票"):
         run_double_moving_average_backtest(data, short_window=2, long_window=3)
+
+
+def test_date_range_loader_reads_only_relevant_annual_partitions(tmp_path) -> None:
+    root = tmp_path / "daily"
+    for year in (2022, 2023, 2024):
+        partition = root / f"year={year}"
+        partition.mkdir(parents=True)
+        pd.DataFrame(
+            {
+                "date": [pd.Timestamp(year, 1, 3)],
+                "symbol": ["000001"],
+                "close": [10.0],
+            }
+        ).to_parquet(partition / "data.parquet", index=False)
+
+    result = load_processed_date_range(
+        root,
+        start_date=date(2023, 1, 1),
+        end_date=date(2024, 1, 3),
+        columns=["date", "symbol", "close"],
+    )
+
+    assert result["date"].dt.year.tolist() == [2023, 2024]

@@ -37,6 +37,11 @@ def test_reporting_saves_isolated_auditable_run(tmp_path: Path) -> None:
         cost_model=costs,
         output_root=tmp_path / "backtests",
         data_manifest=manifest,
+        factor_daily=pd.DataFrame({"date": [pd.Timestamp("2024-01-02")], "spearman_ic": [0.1]}),
+        factor_summary={"mean_spearman_ic": 0.1},
+        factor_values=pd.DataFrame(
+            {"date": [pd.Timestamp("2024-01-02")], "symbol": ["000001"], "alpha001": [0.2]}
+        ),
         now=datetime(2024, 2, 1, tzinfo=UTC),
     )
 
@@ -50,8 +55,13 @@ def test_reporting_saves_isolated_auditable_run(tmp_path: Path) -> None:
         "orders.csv",
         "corporate_actions.csv",
         "positions.parquet",
+        "factor_daily.parquet",
+        "factor_daily.csv",
+        "factor_values.parquet",
         "equity_curve.png",
     }
     config = json.loads((run_dir / "config.json").read_text(encoding="utf-8"))
     assert config["dataset_version"] == "sha256:test"
+    summary = json.loads((run_dir / "summary.json").read_text(encoding="utf-8"))
+    assert summary["factor"]["mean_spearman_ic"] == 0.1
     assert (run_dir / "equity_curve.png").stat().st_size > 0

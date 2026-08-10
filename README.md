@@ -23,6 +23,7 @@
 - 深市历史简称生成点时 ST/退市整理状态；沪市/北交所缺失部分明确标为不完整
 - 指数成分按观测日期存快照，没有历史快照时拒绝使用未来成员
 - 每次回测单独保存配置、数据/代码版本、逐日权益、订单、成交、持仓、汇总和收益图
+- Alpha101 Alpha#1 的点时横截面计算、IC/分组评价和只做多组合映射
 
 项目仍不是券商级撮合器，也不包含 Django、CTP 或实盘交易。详细成交假设见
 [`docs/backtest-assumptions.md`](docs/backtest-assumptions.md)。
@@ -41,6 +42,7 @@ stock-backtester/
 │   ├── market_rules.py         # 印花税、过户费、佣金、滑点
 │   ├── reporting.py            # 结果目录和收益图
 │   ├── strategies/
+│   │   ├── alpha101.py            # Alpha#1 因子、点时过滤和横截面评价
 │   │   └── moving_average.py
 │   └── data/
 │       ├── calendar.py
@@ -228,6 +230,26 @@ stock-backtester backtest-ma \
 
 `strict` 是默认值：持有 `unresolved` 退市股时会报错，要求先补证据。`zero` 和 `recovery` 是显式
 压力测试假设，不代表真实结算。前复权输入必须使用 `--price-mode adjusted`，否则会重复计算分红送转。
+
+## Alpha101 Alpha#1 横截面回测
+
+Alpha#1 按论文公式使用当日及历史数据计算分数。论文没有指定本项目的仓位构建方式，
+因此这里明确映射为：每日选分数位于最高 10% 阈值以上的所有股票（并列整体纳入）、等权只做多、
+下一交易日开盘执行。信号用前复权价，成交用不复权价并处理公司行为、交易费用和滑点。
+
+```bash
+stock-backtester backtest-alpha001 \
+  --start-date 2020-01-01 \
+  --end-date 2025-12-31 \
+  --top-fraction 0.10 \
+  --minimum-universe 100 \
+  --initial-cash 100000000 \
+  --slippage-bps 5 \
+  --delisting-policy zero
+```
+
+`zero` 仅用于当前退市结算仍有未解决事件时的悲观压力测试。结果目录除通用账户文件外，还保存
+`factor_daily.csv/parquet` 和 `factor_values.parquet`，分别记录每日 IC/分组收益与实际入选的因子值。
 
 ## 测试和代码检查
 

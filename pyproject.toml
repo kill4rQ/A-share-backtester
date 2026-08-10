@@ -12,6 +12,7 @@ license = { text = "MIT" }
 authors = [{ name = "stock-backtester contributors" }]
 dependencies = [
     "akshare>=1.16",
+    "numpy>=1.26",
     "pandas>=2.0",
     "pyarrow>=14.0",
     "PyYAML>=6.0",
