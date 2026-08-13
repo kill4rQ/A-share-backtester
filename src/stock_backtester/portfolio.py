@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import bisect
 import math
+from collections import deque
 from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import date
@@ -40,7 +41,9 @@ class PortfolioBacktestResult:
     max_drawdown: float
     trade_count: int
     rejected_order_count: int
+    capacity_constrained_order_count: int
     total_explicit_fees: float
+    total_dividend_tax: float
     total_slippage_cost: float
     daily: pd.DataFrame
     trades: pd.DataFrame
@@ -92,6 +95,7 @@ def _prepare_targets(targets: pd.DataFrame) -> pd.DataFrame:
 def _prepare_corporate_actions(data: pd.DataFrame | None) -> pd.DataFrame:
     columns = [
         "event_date",
+        "listing_date",
         "symbol",
         "event_type",
         "cash_per_share",
@@ -100,6 +104,8 @@ def _prepare_corporate_actions(data: pd.DataFrame | None) -> pd.DataFrame:
         "replacement_symbol",
         "replacement_ratio",
         "recovery_rate",
+        "rights_per_share",
+        "subscription_price",
         "source",
     ]
     if data is None or data.empty:
@@ -113,14 +119,24 @@ def _prepare_corporate_actions(data: pd.DataFrame | None) -> pd.DataFrame:
             prepared[column] = None
     prepared = prepared[columns]
     prepared["event_date"] = pd.to_datetime(prepared["event_date"], errors="coerce").dt.normalize()
+    prepared["listing_date"] = pd.to_datetime(
+        prepared["listing_date"], errors="coerce"
+    ).dt.normalize()
     prepared["symbol"] = prepared["symbol"].astype("string").str.zfill(6)
     prepared["event_type"] = prepared["event_type"].astype("string").str.lower()
-    for column in ("cash_per_share", "share_multiplier", "replacement_ratio", "recovery_rate"):
+    for column in (
+        "cash_per_share",
+        "share_multiplier",
+        "replacement_ratio",
+        "recovery_rate",
+        "rights_per_share",
+        "subscription_price",
+    ):
         prepared[column] = pd.to_numeric(prepared[column], errors="coerce")
     invalid = prepared["event_date"].isna() | prepared["symbol"].isna()
     if invalid.any():
         raise BacktestError("公司行为存在无效日期或股票代码")
-    supported = {"dividend", "split", "merger", "delisting"}
+    supported = {"dividend", "split", "rights", "merger", "delisting"}
     unknown = sorted(set(prepared["event_type"].dropna().astype(str)) - supported)
     if unknown:
         raise BacktestError(f"不支持的公司行为类型：{', '.join(unknown)}")
@@ -142,11 +158,20 @@ def _prepare_security_status(data: pd.DataFrame | None) -> dict[str, list[dict[s
         prepared["effective_to"], errors="coerce"
     ).dt.normalize()
     prepared["price_limit_ratio"] = pd.to_numeric(prepared["price_limit_ratio"], errors="coerce")
+    for column in ("price_limit_up_ratio", "price_limit_down_ratio"):
+        if column not in prepared.columns:
+            prepared[column] = prepared["price_limit_ratio"]
+        prepared[column] = pd.to_numeric(prepared[column], errors="coerce")
     if prepared[["symbol", "effective_from"]].isna().any().any():
         raise BacktestError("证券状态存在无效股票代码或生效日期")
     if (
-        prepared["price_limit_ratio"].isna().any()
+        prepared[["price_limit_ratio", "price_limit_up_ratio", "price_limit_down_ratio"]]
+        .isna()
+        .any()
+        .any()
         or not prepared["price_limit_ratio"].between(0, 1).all()
+        or not prepared["price_limit_up_ratio"].between(0, 1).all()
+        or not prepared["price_limit_down_ratio"].between(0, 1).all()
     ):
         raise BacktestError("证券状态的涨跌停比例必须在 0 到 1 之间")
     return {
@@ -175,13 +200,96 @@ def _number(value: object) -> float | None:
     return number if math.isfinite(number) else None
 
 
+def _dividend_tax_rate(
+    acquired_on: date,
+    sold_on: date,
+    dividend_date: date,
+) -> float:
+    holding_days = (sold_on - acquired_on).days
+    if holding_days <= 30:
+        return 0.20
+    if holding_days <= 365:
+        return 0.10
+    return 0.0 if dividend_date >= date(2015, 9, 8) else 0.05
+
+
+def _consume_tax_lots(
+    tax_lots: dict[str, deque[dict[str, object]]],
+    symbol: str,
+    shares: int,
+    sold_on: date,
+) -> float:
+    remaining = shares
+    tax = 0.0
+    lots = tax_lots.setdefault(symbol, deque())
+    while remaining > 0 and lots:
+        lot = lots[0]
+        lot_shares = int(lot["shares"])
+        taken = min(remaining, lot_shares)
+        fraction = taken / lot_shares
+        acquired_on = lot["acquired_on"]
+        assert isinstance(acquired_on, date)
+        distributions = lot["distributions"]
+        assert isinstance(distributions, list)
+        for distribution in distributions:
+            dividend_date = distribution["date"]
+            assert isinstance(dividend_date, date)
+            gross_cash = float(distribution["gross_cash"])
+            sold_cash = gross_cash * fraction
+            tax += sold_cash * _dividend_tax_rate(acquired_on, sold_on, dividend_date)
+            distribution["gross_cash"] = gross_cash - sold_cash
+        lot["shares"] = lot_shares - taken
+        remaining -= taken
+        if int(lot["shares"]) == 0:
+            lots.popleft()
+    if remaining:
+        raise BacktestError(f"{symbol} 红利税持仓批次与账户差 {remaining} 股")
+    if not lots:
+        tax_lots.pop(symbol, None)
+    return tax
+
+
+def _scale_tax_lots(
+    tax_lots: dict[str, deque[dict[str, object]]],
+    symbol: str,
+    target_shares: int,
+) -> None:
+    lots = tax_lots.get(symbol)
+    if not lots:
+        return
+    old_total = sum(int(lot["shares"]) for lot in lots)
+    if old_total <= 0:
+        return
+    allocated = 0
+    for lot in list(lots)[:-1]:
+        scaled = int(math.floor(int(lot["shares"]) * target_shares / old_total))
+        lot["shares"] = scaled
+        allocated += scaled
+    lots[-1]["shares"] = target_shares - allocated
+
+
+def _transfer_tax_lots(
+    tax_lots: dict[str, deque[dict[str, object]]],
+    old_symbol: str,
+    new_symbol: str,
+    target_shares: int,
+) -> None:
+    lots = tax_lots.pop(old_symbol, deque())
+    if not lots:
+        return
+    temporary = {new_symbol: lots}
+    _scale_tax_lots(temporary, new_symbol, target_shares)
+    destination = tax_lots.setdefault(new_symbol, deque())
+    destination.extend(temporary[new_symbol])
+
+
 def _one_price_limit_blocked(
     row: pd.Series,
     previous_close: float | None,
     side: str,
     limit_ratio: float = 0.10,
 ) -> bool:
-    if previous_close is None or previous_close <= 0:
+    if previous_close is None or previous_close <= 0 or limit_ratio <= 0:
         return False
     is_one_price = (
         max(float(row["open"]), float(row["high"]), float(row["low"]), float(row["close"]))
@@ -209,9 +317,34 @@ def _empty_trade_frame() -> pd.DataFrame:
             "commission",
             "stamp_duty",
             "transfer_fee",
+            "dividend_tax",
             "slippage_cost",
+            "effective_slippage_bps",
+            "average_daily_volume",
+            "participation_rate",
+            "lagged_daily_volatility",
             "total_cost",
             "cash_after",
+        ]
+    )
+
+
+def _empty_order_frame() -> pd.DataFrame:
+    return pd.DataFrame(
+        columns=[
+            "signal_date",
+            "date",
+            "symbol",
+            "side",
+            "target_weight",
+            "requested_shares",
+            "filled_shares",
+            "average_daily_volume",
+            "capacity_shares",
+            "participation_rate",
+            "lagged_daily_volatility",
+            "status",
+            "reason",
         ]
     )
 
@@ -221,14 +354,20 @@ def _empty_action_frame() -> pd.DataFrame:
         columns=[
             "date",
             "event_date",
+            "listing_date",
             "symbol",
             "event_type",
             "settlement_type",
             "shares_before",
             "shares_after",
             "cash_change",
+            "dividend_tax",
             "replacement_symbol",
             "replacement_shares",
+            "fractional_shares_discarded",
+            "entitled_shares",
+            "subscribed_shares",
+            "subscription_price",
             "status",
             "source",
         ]
@@ -245,6 +384,8 @@ def run_portfolio_backtest(
     trading_calendar: Iterable[object] | None = None,
     corporate_actions: pd.DataFrame | None = None,
     security_status: pd.DataFrame | None = None,
+    rights_policy: Literal["ignore", "subscribe_with_cash"] = "ignore",
+    dividend_tax_policy: Literal["none", "deferred_individual"] = "deferred_individual",
     delisting_policy: Literal["strict", "zero", "recovery"] = "strict",
     delisting_recovery_rate: float = 0.0,
 ) -> PortfolioBacktestResult:
@@ -260,6 +401,10 @@ def run_portfolio_backtest(
         raise BacktestError("初始资金和每手股数必须大于零")
     if delisting_policy not in {"strict", "zero", "recovery"}:
         raise BacktestError("退市策略必须是 strict、zero 或 recovery")
+    if rights_policy not in {"ignore", "subscribe_with_cash"}:
+        raise BacktestError("配股策略必须是 ignore 或 subscribe_with_cash")
+    if dividend_tax_policy not in {"none", "deferred_individual"}:
+        raise BacktestError("红利税策略必须是 none 或 deferred_individual")
     if not 0 <= delisting_recovery_rate <= 1:
         raise BacktestError("退市回收率必须在 0 到 1 之间")
     market = _prepare_market(market_data)
@@ -306,12 +451,16 @@ def run_portfolio_backtest(
 
     cash = float(initial_cash)
     holdings: dict[str, int] = {}
+    tax_lots: dict[str, deque[dict[str, object]]] = {}
     last_close: dict[str, float] = {}
+    volume_history: dict[str, deque[float]] = {}
+    volatility_history: dict[str, deque[float]] = {}
     daily_rows: list[dict[str, object]] = []
     trade_rows: list[dict[str, object]] = []
     order_rows: list[dict[str, object]] = []
     position_rows: list[dict[str, object]] = []
     corporate_action_rows: list[dict[str, object]] = []
+    rights_listing_schedule: dict[pd.Timestamp, list[dict[str, object]]] = {}
     pending_actions: list[dict[str, object]] = []
     terminal_symbols: set[str] = set()
     previous_equity = float(initial_cash)
@@ -321,10 +470,48 @@ def run_portfolio_backtest(
         if day is None:
             day = pd.DataFrame(columns=market.columns).set_index("symbol")
         day_fees = 0.0
+        day_dividend_tax = 0.0
         day_slippage = 0.0
         day_gross_traded = 0.0
         day_trade_count = 0
         day_rejected = 0
+        day_capacity_constrained = 0
+
+        for receipt in rights_listing_schedule.get(timestamp, []):
+            symbol = str(receipt["symbol"])
+            subscribed_shares = int(receipt["subscribed_shares"])
+            shares_before = holdings.get(symbol, 0)
+            holdings[symbol] = shares_before + subscribed_shares
+            if dividend_tax_policy == "deferred_individual":
+                tax_lots.setdefault(symbol, deque()).append(
+                    {
+                        "acquired_on": timestamp.date(),
+                        "shares": subscribed_shares,
+                        "distributions": [],
+                    }
+                )
+            corporate_action_rows.append(
+                {
+                    "date": timestamp,
+                    "event_date": receipt["event_date"],
+                    "listing_date": receipt["listing_date"],
+                    "symbol": symbol,
+                    "event_type": "rights_listing",
+                    "settlement_type": "",
+                    "shares_before": shares_before,
+                    "shares_after": holdings[symbol],
+                    "cash_change": 0.0,
+                    "dividend_tax": 0.0,
+                    "replacement_symbol": None,
+                    "replacement_shares": 0,
+                    "fractional_shares_discarded": 0.0,
+                    "entitled_shares": int(receipt["entitled_shares"]),
+                    "subscribed_shares": subscribed_shares,
+                    "subscription_price": receipt["subscription_price"],
+                    "status": "listed",
+                    "source": receipt.get("source"),
+                }
+            )
 
         for event in event_schedule.get(timestamp, []):
             symbol = str(event["symbol"])
@@ -338,8 +525,13 @@ def run_portfolio_backtest(
             shares_before = holdings.get(symbol, 0)
             shares_after = shares_before
             cash_change = 0.0
+            event_dividend_tax = 0.0
             replacement_symbol: str | None = None
             replacement_shares = 0
+            fractional_shares_discarded = 0.0
+            entitled_shares = 0
+            subscribed_shares = 0
+            subscription_price: float | None = None
             event_status = "applied" if shares_before > 0 else "no_position"
 
             if event_type == "dividend" and shares_before > 0:
@@ -348,14 +540,83 @@ def run_portfolio_backtest(
                     raise BacktestError(f"{symbol} {timestamp.date()} 的现金分红金额无效")
                 cash_change = shares_before * cash_per_share
                 cash += cash_change
+                if dividend_tax_policy == "deferred_individual":
+                    for lot in tax_lots.get(symbol, deque()):
+                        distributions = lot["distributions"]
+                        assert isinstance(distributions, list)
+                        distributions.append(
+                            {
+                                "date": timestamp.date(),
+                                "gross_cash": int(lot["shares"]) * cash_per_share,
+                            }
+                        )
             elif event_type == "split" and shares_before > 0:
                 multiplier = _number(event.get("share_multiplier"))
                 if multiplier is None or multiplier <= 0:
                     raise BacktestError(f"{symbol} {timestamp.date()} 的送转比例无效")
-                shares_after = int(round(shares_before * multiplier))
+                exact_shares = shares_before * multiplier
+                shares_after = int(math.floor(exact_shares + 1e-9))
+                fractional_shares_discarded = exact_shares - shares_after
                 holdings[symbol] = shares_after
+                if dividend_tax_policy == "deferred_individual":
+                    _scale_tax_lots(tax_lots, symbol, shares_after)
                 if symbol in last_close:
                     last_close[symbol] /= multiplier
+            elif event_type == "rights" and shares_before > 0:
+                rights_per_share = _number(event.get("rights_per_share"))
+                subscription_price = _number(event.get("subscription_price"))
+                listing_date = event.get("listing_date")
+                if (
+                    rights_per_share is None
+                    or rights_per_share <= 0
+                    or subscription_price is None
+                    or subscription_price < 0
+                    or listing_date is None
+                    or pd.isna(listing_date)
+                ):
+                    raise BacktestError(f"{symbol} {timestamp.date()} 的配股事件字段无效")
+                entitled_shares = int(math.floor(shares_before * rights_per_share))
+                if rights_policy == "ignore":
+                    event_status = "ignored_by_policy"
+                elif entitled_shares <= 0:
+                    event_status = "entitlement_below_one_share"
+                else:
+                    affordable = (
+                        entitled_shares
+                        if subscription_price == 0
+                        else min(entitled_shares, int(cash // subscription_price))
+                    )
+                    subscribed_shares = max(affordable, 0)
+                    cash_change = -subscribed_shares * subscription_price
+                    cash += cash_change
+                    event_status = (
+                        "subscribed_in_full"
+                        if subscribed_shares == entitled_shares
+                        else "partially_subscribed"
+                        if subscribed_shares > 0
+                        else "skipped_insufficient_cash"
+                    )
+                    if subscribed_shares > 0:
+                        listing_index = bisect.bisect_left(
+                            calendar, max(pd.Timestamp(listing_date), timestamp)
+                        )
+                        if listing_index >= len(calendar):
+                            raise BacktestError(
+                                f"{symbol} 配股上市日超出回测交易日历，无法入账"
+                            )
+                        rights_listing_schedule.setdefault(
+                            calendar[listing_index], []
+                        ).append(
+                            {
+                                "event_date": event["event_date"],
+                                "listing_date": listing_date,
+                                "symbol": symbol,
+                                "entitled_shares": entitled_shares,
+                                "subscribed_shares": subscribed_shares,
+                                "subscription_price": subscription_price,
+                                "source": event.get("source"),
+                            }
+                        )
             elif event_type in {"merger", "delisting"}:
                 terminal_symbols.add(symbol)
                 pending_actions = [
@@ -374,6 +635,12 @@ def run_portfolio_backtest(
                         if cash_per_share is None or cash_per_share < 0:
                             raise BacktestError(f"{symbol} 的现金结算缺少有效每股价格")
                         cash_change = shares_before * cash_per_share
+                        if dividend_tax_policy == "deferred_individual":
+                            event_dividend_tax = _consume_tax_lots(
+                                tax_lots, symbol, shares_before, timestamp.date()
+                            )
+                            cash_change -= event_dividend_tax
+                            day_dividend_tax += event_dividend_tax
                         cash += cash_change
                         holdings.pop(symbol, None)
                         shares_after = 0
@@ -384,13 +651,28 @@ def run_portfolio_backtest(
                     }:
                         if not replacement_symbol or replacement_ratio is None:
                             raise BacktestError(f"{symbol} 的换股结算缺少新代码或换股比例")
-                        replacement_shares = int(round(shares_before * replacement_ratio))
+                        exact_replacement = shares_before * replacement_ratio
+                        replacement_shares = int(math.floor(exact_replacement + 1e-9))
+                        fractional_shares_discarded = (
+                            exact_replacement - replacement_shares
+                        )
                         holdings.pop(symbol, None)
                         holdings[replacement_symbol] = (
                             holdings.get(replacement_symbol, 0) + replacement_shares
                         )
+                        if dividend_tax_policy == "deferred_individual":
+                            _transfer_tax_lots(
+                                tax_lots, symbol, replacement_symbol, replacement_shares
+                            )
                         shares_after = 0
                     elif effective_settlement in {"zero", "writeoff", "bankruptcy"}:
+                        if dividend_tax_policy == "deferred_individual":
+                            event_dividend_tax = _consume_tax_lots(
+                                tax_lots, symbol, shares_before, timestamp.date()
+                            )
+                            cash -= event_dividend_tax
+                            cash_change -= event_dividend_tax
+                            day_dividend_tax += event_dividend_tax
                         holdings.pop(symbol, None)
                         shares_after = 0
                     elif effective_settlement == "transfer_board":
@@ -405,6 +687,13 @@ def run_portfolio_backtest(
                             raise BacktestError(f"{symbol} 转入退市板块但缺少可审计残余价值")
                         last_close[symbol] = terminal_mark
                     elif delisting_policy == "zero":
+                        if dividend_tax_policy == "deferred_individual":
+                            event_dividend_tax = _consume_tax_lots(
+                                tax_lots, symbol, shares_before, timestamp.date()
+                            )
+                            cash -= event_dividend_tax
+                            cash_change -= event_dividend_tax
+                            day_dividend_tax += event_dividend_tax
                         holdings.pop(symbol, None)
                         shares_after = 0
                         settlement = "policy_zero"
@@ -413,6 +702,12 @@ def run_portfolio_backtest(
                             recovery_rate if recovery_rate is not None else delisting_recovery_rate
                         )
                         cash_change = shares_before * last_close.get(symbol, 0.0) * rate
+                        if dividend_tax_policy == "deferred_individual":
+                            event_dividend_tax = _consume_tax_lots(
+                                tax_lots, symbol, shares_before, timestamp.date()
+                            )
+                            cash_change -= event_dividend_tax
+                            day_dividend_tax += event_dividend_tax
                         cash += cash_change
                         holdings.pop(symbol, None)
                         shares_after = 0
@@ -427,14 +722,20 @@ def run_portfolio_backtest(
                 {
                     "date": timestamp,
                     "event_date": event["event_date"],
+                    "listing_date": event.get("listing_date"),
                     "symbol": symbol,
                     "event_type": event_type,
                     "settlement_type": settlement,
                     "shares_before": shares_before,
                     "shares_after": shares_after,
                     "cash_change": cash_change,
+                    "dividend_tax": event_dividend_tax,
                     "replacement_symbol": replacement_symbol,
                     "replacement_shares": replacement_shares,
+                    "fractional_shares_discarded": fractional_shares_discarded,
+                    "entitled_shares": entitled_shares,
+                    "subscribed_shares": subscribed_shares,
+                    "subscription_price": subscription_price,
                     "status": event_status,
                     "source": event.get("source"),
                 }
@@ -498,6 +799,10 @@ def run_portfolio_backtest(
                 target_weight = float(action["target_weight"])
                 reason = ""
                 filled_shares = 0
+                average_daily_volume: float | None = None
+                capacity_shares: int | None = None
+                participation_rate: float | None = None
+                daily_volatility: float | None = None
                 status_row = _status_on(status_records, symbol, timestamp)
                 if symbol in terminal_symbols:
                     reason = "terminal_security"
@@ -520,45 +825,119 @@ def run_portfolio_backtest(
                         row,
                         previous_close,
                         side,
-                        float(status_row["price_limit_ratio"]) if status_row is not None else 0.10,
+                        (
+                            float(
+                                status_row[
+                                    "price_limit_up_ratio"
+                                    if side == "buy"
+                                    else "price_limit_down_ratio"
+                                ]
+                            )
+                            if status_row is not None
+                            else 0.10
+                        ),
                     ):
                         reason = "one_price_limit_board"
                     else:
                         market_price = float(row["open"])
-                        candidate = int(requested_shares // lot_size) * lot_size
                         if side == "sell":
-                            candidate = min(candidate, holdings.get(symbol, 0))
+                            current_holding = holdings.get(symbol, 0)
+                            candidate = (
+                                current_holding
+                                if requested_shares >= current_holding
+                                else int(requested_shares // lot_size) * lot_size
+                            )
+                        else:
+                            candidate = int(requested_shares // lot_size) * lot_size
+                        if costs.slippage_model in {"volume_share", "square_root"}:
+                            history = volume_history.get(symbol)
+                            if history:
+                                average_daily_volume = sum(history) / len(history)
+                                capacity_shares = (
+                                    int(
+                                        average_daily_volume
+                                        * costs.max_participation_rate
+                                        // lot_size
+                                    )
+                                    * lot_size
+                                )
+                                candidate = min(candidate, capacity_shares)
+                                if capacity_shares <= 0:
+                                    reason = "participation_cap_below_lot"
+                            else:
+                                candidate = 0
+                                reason = "missing_liquidity_history"
+                        volatility = volatility_history.get(symbol)
+                        if volatility and len(volatility) >= 2:
+                            daily_volatility = math.sqrt(
+                                sum(value**2 for value in volatility) / len(volatility)
+                            )
                         while side == "buy" and candidate > 0:
+                            participation_rate = (
+                                candidate / average_daily_volume
+                                if average_daily_volume
+                                else None
+                            )
                             estimate = costs.calculate(
                                 side="buy",
                                 market_price=market_price,
                                 shares=candidate,
                                 trade_date=timestamp.date(),
                                 symbol=symbol,
+                                participation_rate=participation_rate,
+                                daily_volatility=daily_volatility,
                             )
                             if estimate.gross_value + estimate.explicit_fees <= cash:
                                 break
                             candidate -= lot_size
                         if candidate <= 0:
-                            reason = "insufficient_cash_or_below_lot"
+                            reason = reason or "insufficient_cash_or_below_lot"
                         else:
+                            participation_rate = (
+                                candidate / average_daily_volume
+                                if average_daily_volume
+                                else None
+                            )
                             breakdown = costs.calculate(
                                 side=side,
                                 market_price=market_price,
                                 shares=candidate,
                                 trade_date=timestamp.date(),
                                 symbol=symbol,
+                                participation_rate=participation_rate,
+                                daily_volatility=daily_volatility,
                             )
                             if side == "buy":
                                 cash -= breakdown.gross_value + breakdown.explicit_fees
                                 holdings[symbol] = holdings.get(symbol, 0) + candidate
+                                if dividend_tax_policy == "deferred_individual":
+                                    tax_lots.setdefault(symbol, deque()).append(
+                                        {
+                                            "acquired_on": timestamp.date(),
+                                            "shares": candidate,
+                                            "distributions": [],
+                                        }
+                                    )
+                                dividend_tax = 0.0
                             else:
-                                cash += breakdown.gross_value - breakdown.explicit_fees
+                                dividend_tax = (
+                                    _consume_tax_lots(
+                                        tax_lots, symbol, candidate, timestamp.date()
+                                    )
+                                    if dividend_tax_policy == "deferred_individual"
+                                    else 0.0
+                                )
+                                cash += (
+                                    breakdown.gross_value
+                                    - breakdown.explicit_fees
+                                    - dividend_tax
+                                )
                                 holdings[symbol] = holdings.get(symbol, 0) - candidate
                                 if holdings[symbol] == 0:
                                     del holdings[symbol]
                             filled_shares = candidate
                             day_fees += breakdown.explicit_fees
+                            day_dividend_tax += dividend_tax
                             day_slippage += breakdown.slippage_cost
                             day_gross_traded += breakdown.gross_value
                             day_trade_count += 1
@@ -575,18 +954,47 @@ def run_portfolio_backtest(
                                     "commission": breakdown.commission,
                                     "stamp_duty": breakdown.stamp_duty,
                                     "transfer_fee": breakdown.transfer_fee,
+                                    "dividend_tax": dividend_tax,
                                     "slippage_cost": breakdown.slippage_cost,
-                                    "total_cost": breakdown.total_cost,
+                                    "effective_slippage_bps": (
+                                        breakdown.effective_slippage_bps
+                                    ),
+                                    "average_daily_volume": average_daily_volume,
+                                    "participation_rate": participation_rate,
+                                    "lagged_daily_volatility": daily_volatility,
+                                    "total_cost": breakdown.total_cost + dividend_tax,
                                     "cash_after": cash,
                                 }
                             )
-                status = "filled" if filled_shares > 0 else "rejected"
+                partially_filled = (
+                    filled_shares > 0
+                    and capacity_shares is not None
+                    and requested_shares > capacity_shares
+                )
+                status = (
+                    "partially_filled"
+                    if partially_filled
+                    else "filled"
+                    if filled_shares > 0
+                    else "rejected"
+                )
+                if partially_filled:
+                    reason = "participation_cap"
+                    day_capacity_constrained += 1
+                    retry_actions.append(
+                        {
+                            **action,
+                            "requested_shares": requested_shares - filled_shares,
+                        }
+                    )
                 if status == "rejected":
                     day_rejected += 1
                     if reason in {
                         "missing_bar",
                         "suspended_or_no_liquidity",
                         "one_price_limit_board",
+                        "missing_liquidity_history",
+                        "participation_cap_below_lot",
                     }:
                         retry_actions.append(action)
                 order_rows.append(
@@ -598,6 +1006,10 @@ def run_portfolio_backtest(
                         "target_weight": target_weight,
                         "requested_shares": requested_shares,
                         "filled_shares": filled_shares,
+                        "average_daily_volume": average_daily_volume,
+                        "capacity_shares": capacity_shares,
+                        "participation_rate": participation_rate,
+                        "lagged_daily_volatility": daily_volatility,
                         "status": status,
                         "reason": reason,
                     }
@@ -605,7 +1017,23 @@ def run_portfolio_backtest(
             pending_actions = retry_actions
 
         for symbol, row in day.iterrows():
-            last_close[str(symbol)] = float(row["close"])
+            symbol = str(symbol)
+            close = float(row["close"])
+            high = float(row["high"])
+            low = float(row["low"])
+            if high >= low > 0:
+                volatility = volatility_history.setdefault(
+                    symbol, deque(maxlen=costs.volatility_lookback)
+                )
+                # Parkinson's high-low estimator avoids treating an unadjusted
+                # ex-dividend close gap as trading volatility.
+                volatility.append(abs(math.log(high / low)) / math.sqrt(4 * math.log(2)))
+            last_close[symbol] = close
+            history = volume_history.setdefault(
+                symbol, deque(maxlen=costs.volume_lookback)
+            )
+            if float(row["volume"]) > 0:
+                history.append(float(row["volume"]))
         market_value = sum(
             shares * last_close.get(symbol, 0.0) for symbol, shares in holdings.items()
         )
@@ -621,9 +1049,11 @@ def run_portfolio_backtest(
                 "cumulative_return": equity / initial_cash - 1,
                 "turnover": day_gross_traded / previous_equity if previous_equity else 0.0,
                 "explicit_fees": day_fees,
+                "dividend_tax": day_dividend_tax,
                 "slippage_cost": day_slippage,
                 "trade_count": day_trade_count,
                 "rejected_order_count": day_rejected,
+                "capacity_constrained_order_count": day_capacity_constrained,
                 "position_count": len(holdings),
             }
         )
@@ -644,7 +1074,7 @@ def run_portfolio_backtest(
     daily_frame = pd.DataFrame(daily_rows)
     daily_frame["drawdown"] = daily_frame["equity"] / daily_frame["equity"].cummax() - 1
     trades = pd.DataFrame(trade_rows) if trade_rows else _empty_trade_frame()
-    orders = pd.DataFrame(order_rows)
+    orders = pd.DataFrame(order_rows) if order_rows else _empty_order_frame()
     positions = pd.DataFrame(position_rows)
     applied_actions = (
         pd.DataFrame(corporate_action_rows) if corporate_action_rows else _empty_action_frame()
@@ -678,9 +1108,16 @@ def run_portfolio_backtest(
         rejected_order_count=int((orders.get("status") == "rejected").sum())
         if not orders.empty
         else 0,
+        capacity_constrained_order_count=int(
+            (orders.get("status") == "partially_filled").sum()
+        )
+        if not orders.empty
+        else 0,
         total_explicit_fees=float(
             trades["commission"].sum() + trades["stamp_duty"].sum() + trades["transfer_fee"].sum()
         ),
+        total_dividend_tax=float(trades["dividend_tax"].sum())
+        + float(applied_actions["dividend_tax"].sum()),
         total_slippage_cost=float(trades["slippage_cost"].sum()),
         daily=daily_frame,
         trades=trades,

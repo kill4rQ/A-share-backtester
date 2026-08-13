@@ -187,6 +187,101 @@ def test_portfolio_applies_cash_dividend_and_split_to_unadjusted_prices() -> Non
     assert result.corporate_actions["cash_change"].sum() == pytest.approx(100)
 
 
+def test_portfolio_subscribes_rights_on_record_date_and_lists_later() -> None:
+    market = _single_market([10.0, 10.0, 10.0, 10.0])
+    targets = pd.DataFrame(
+        {"date": ["2024-01-02"], "symbol": ["000001"], "target_weight": [0.5]}
+    )
+    actions = pd.DataFrame(
+        {
+            "event_date": ["2024-01-04"],
+            "listing_date": ["2024-01-05"],
+            "symbol": ["000001"],
+            "event_type": ["rights"],
+            "rights_per_share": [0.3],
+            "subscription_price": [5.0],
+        }
+    )
+
+    result = run_portfolio_backtest(
+        market,
+        targets,
+        initial_cash=20_000,
+        cost_model=_zero_costs(),
+        corporate_actions=actions,
+        rights_policy="subscribe_with_cash",
+    )
+
+    assert result.positions.iloc[-1]["shares"] == 1_300
+    assert result.corporate_actions["event_type"].tolist() == ["rights", "rights_listing"]
+    assert result.corporate_actions.iloc[0]["cash_change"] == pytest.approx(-1_500)
+    assert result.corporate_actions.iloc[0]["status"] == "subscribed_in_full"
+
+
+def test_portfolio_can_fully_sell_odd_lot_created_by_split() -> None:
+    market = _single_market([10.0, 10.0, 10.0, 10.0])
+    targets = pd.DataFrame(
+        {
+            "date": ["2024-01-02", "2024-01-04"],
+            "symbol": ["000001", "000001"],
+            "target_weight": [1.0, 0.0],
+        }
+    )
+    actions = pd.DataFrame(
+        {
+            "event_date": ["2024-01-04"],
+            "symbol": ["000001"],
+            "event_type": ["split"],
+            "share_multiplier": [1.05],
+        }
+    )
+
+    result = run_portfolio_backtest(
+        market,
+        targets,
+        initial_cash=10_000,
+        cost_model=_zero_costs(),
+        corporate_actions=actions,
+    )
+
+    sell = result.trades[result.trades["side"] == "sell"].iloc[0]
+    assert sell["shares"] == 1_050
+    assert result.positions[result.positions["date"] == pd.Timestamp("2024-01-05")].empty
+
+
+def test_portfolio_defers_individual_dividend_tax_until_sale() -> None:
+    market = _single_market([10.0, 10.0, 10.0, 10.0])
+    targets = pd.DataFrame(
+        {
+            "date": ["2024-01-02", "2024-01-04"],
+            "symbol": ["000001", "000001"],
+            "target_weight": [1.0, 0.0],
+        }
+    )
+    actions = pd.DataFrame(
+        {
+            "event_date": ["2024-01-04"],
+            "symbol": ["000001"],
+            "event_type": ["dividend"],
+            "cash_per_share": [1.0],
+        }
+    )
+
+    result = run_portfolio_backtest(
+        market,
+        targets,
+        initial_cash=10_000,
+        cost_model=_zero_costs(),
+        corporate_actions=actions,
+        dividend_tax_policy="deferred_individual",
+    )
+
+    sell = result.trades[result.trades["side"] == "sell"].iloc[0]
+    assert sell["dividend_tax"] == pytest.approx(200)
+    assert result.total_dividend_tax == pytest.approx(200)
+    assert result.final_equity == pytest.approx(10_800)
+
+
 def test_portfolio_fails_closed_on_unresolved_delisting() -> None:
     actions = pd.DataFrame(
         {
@@ -249,7 +344,7 @@ def test_portfolio_converts_absorption_merger_into_replacement_holding() -> None
             "event_type": ["merger"],
             "settlement_type": ["share_exchange"],
             "replacement_symbol": ["600519"],
-            "replacement_ratio": [0.5],
+            "replacement_ratio": [0.5005],
         }
     )
     result = run_portfolio_backtest(
@@ -262,7 +357,56 @@ def test_portfolio_converts_absorption_merger_into_replacement_holding() -> None
     final = result.positions[result.positions["date"] == pd.Timestamp("2024-01-04")]
     assert final.iloc[0]["symbol"] == "600519"
     assert final.iloc[0]["shares"] == 500
+    assert result.corporate_actions.iloc[0]["fractional_shares_discarded"] == pytest.approx(
+        0.5
+    )
     assert result.final_equity == pytest.approx(10_000)
+
+
+def test_share_exchange_preserves_existing_replacement_tax_lots() -> None:
+    market = _market()
+    extra_day = market[market["date"] == pd.Timestamp("2024-01-04")].copy()
+    extra_day["date"] = pd.Timestamp("2024-01-05")
+    market = pd.concat([market, extra_day], ignore_index=True)
+    targets = pd.DataFrame(
+        {
+            "date": ["2024-01-02", "2024-01-02", "2024-01-04"],
+            "symbol": ["000001", "600519", "600519"],
+            "target_weight": [0.5, 0.5, 0.0],
+        }
+    )
+    actions = pd.DataFrame(
+        [
+            {
+                "event_date": "2024-01-04",
+                "symbol": symbol,
+                "event_type": "dividend",
+                "cash_per_share": 1.0,
+            }
+            for symbol in ("000001", "600519")
+        ]
+        + [
+            {
+                "event_date": "2024-01-04",
+                "symbol": "000001",
+                "event_type": "merger",
+                "settlement_type": "share_exchange",
+                "replacement_symbol": "600519",
+                "replacement_ratio": 0.5,
+            }
+        ]
+    )
+
+    result = run_portfolio_backtest(
+        market,
+        targets,
+        initial_cash=20_000,
+        cost_model=_zero_costs(),
+        corporate_actions=actions,
+        dividend_tax_policy="deferred_individual",
+    )
+
+    assert result.total_dividend_tax == pytest.approx(400)
 
 
 def test_portfolio_uses_point_in_time_st_limit_and_delisting_buy_eligibility() -> None:
@@ -297,3 +441,121 @@ def test_portfolio_uses_point_in_time_st_limit_and_delisting_buy_eligibility() -
     )
     assert result.orders.iloc[0]["reason"] == "security_not_eligible_for_buy"
     assert len(result.orders) == 1
+
+
+def test_portfolio_caps_volume_share_fill_using_only_prior_volume() -> None:
+    market = _single_market([10.0, 10.0, 10.0, 10.0])
+    market["volume"] = [10_000, 1_000_000, 1_000_000, 1_000_000]
+    market["amount"] = market["volume"] * market["close"]
+    costs = AShareCostModel(
+        commission_rate=0,
+        minimum_commission=0,
+        slippage_bps=0,
+        slippage_model="volume_share",
+        max_participation_rate=0.025,
+        volume_lookback=20,
+        price_impact=0,
+        stamp_duty_before_2023_08_28=0,
+        stamp_duty_from_2023_08_28=0,
+        transfer_fee_before_2022_04_29=0,
+        transfer_fee_from_2022_04_29=0,
+    )
+
+    result = run_portfolio_backtest(
+        market,
+        _full_weight(),
+        initial_cash=10_000,
+        cost_model=costs,
+    )
+
+    first = result.orders.iloc[0]
+    assert first["date"] == pd.Timestamp("2024-01-03")
+    assert first["status"] == "partially_filled"
+    assert first["reason"] == "participation_cap"
+    assert first["average_daily_volume"] == pytest.approx(10_000)
+    assert first["capacity_shares"] == 200
+    assert first["filled_shares"] == 200
+    assert result.capacity_constrained_order_count == 1
+
+
+def test_portfolio_square_root_impact_uses_only_prior_high_low_volatility() -> None:
+    market = _single_market([10.0, 10.0, 10.0, 10.0])
+    targets = pd.DataFrame(
+        {"date": ["2024-01-03"], "symbol": ["000001"], "target_weight": [1.0]}
+    )
+    costs = AShareCostModel(
+        commission_rate=0,
+        minimum_commission=0,
+        slippage_bps=5,
+        slippage_model="square_root",
+        max_participation_rate=0.025,
+        square_root_impact_coefficient=0.5,
+        stamp_duty_before_2023_08_28=0,
+        stamp_duty_from_2023_08_28=0,
+        transfer_fee_before_2022_04_29=0,
+        transfer_fee_from_2022_04_29=0,
+    )
+
+    result = run_portfolio_backtest(
+        market,
+        targets,
+        initial_cash=2_000,
+        cost_model=costs,
+    )
+
+    trade = result.trades.iloc[0]
+    assert trade["date"] == pd.Timestamp("2024-01-04")
+    assert trade["lagged_daily_volatility"] > 0
+    assert trade["effective_slippage_bps"] > 5
+
+
+def test_zero_price_limit_ratio_disables_one_price_board_rejection() -> None:
+    market = _single_market([10.0, 15.0, 15.0])
+    market.loc[market["date"] >= pd.Timestamp("2024-01-03"), ["high", "low"]] = 15.0
+    status = pd.DataFrame(
+        {
+            "symbol": ["000001"],
+            "effective_from": ["2024-01-01"],
+            "effective_to": [None],
+            "is_tradable": [True],
+            "eligible_for_buy": [True],
+            "price_limit_ratio": [0.0],
+        }
+    )
+
+    result = run_portfolio_backtest(
+        market,
+        _full_weight(),
+        initial_cash=15_000,
+        cost_model=_zero_costs(),
+        security_status=status,
+    )
+
+    assert result.orders.iloc[0]["status"] == "filled"
+
+
+def test_portfolio_uses_side_specific_asymmetric_price_limits() -> None:
+    market = _single_market([10.0, 14.4, 14.4])
+    market.loc[market["date"] >= pd.Timestamp("2024-01-03"), ["high", "low"]] = 14.4
+    status = pd.DataFrame(
+        {
+            "symbol": ["000001"],
+            "effective_from": ["2024-01-01"],
+            "effective_to": [None],
+            "is_tradable": [True],
+            "eligible_for_buy": [True],
+            "price_limit_ratio": [0.44],
+            "price_limit_up_ratio": [0.44],
+            "price_limit_down_ratio": [0.36],
+        }
+    )
+
+    result = run_portfolio_backtest(
+        market,
+        _full_weight(),
+        initial_cash=20_000,
+        cost_model=_zero_costs(),
+        security_status=status,
+    )
+
+    assert result.orders.iloc[0]["reason"] == "one_price_limit_board"

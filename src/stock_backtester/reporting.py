@@ -305,10 +305,18 @@ def save_portfolio_backtest(
             "sell_before_buy": True,
             "t_plus_one": "implicit_at_daily_frequency",
             "limit_board_model": (
-                "reject one-price boards near the point-in-time security limit ratio"
+                "reject one-price boards using point-in-time side-specific limit ratios"
             ),
             "temporary_rejection": "retry on later market days until replaced by a new target",
+            "liquidity": (
+                "capacity models use only trailing volume and volatility known before "
+                "execution; residual orders retry on later market days"
+            ),
             "corporate_actions": "applied before the event-date open when supplied",
+            "dividend_tax": (
+                "when enabled, dividends are paid gross and individual holding-period tax "
+                "is withheld from cash on disposal"
+            ),
         },
     }
     summary: dict[str, object] = {
@@ -323,8 +331,10 @@ def save_portfolio_backtest(
         "max_drawdown": result.max_drawdown,
         "trade_count": result.trade_count,
         "rejected_order_count": result.rejected_order_count,
+        "capacity_constrained_order_count": result.capacity_constrained_order_count,
         "corporate_action_count": len(result.corporate_actions),
         "total_explicit_fees": result.total_explicit_fees,
+        "total_dividend_tax": result.total_dividend_tax,
         "total_slippage_cost": result.total_slippage_cost,
         "benchmark_total_return": benchmark_total_return,
         "benchmark_name": benchmark_name,

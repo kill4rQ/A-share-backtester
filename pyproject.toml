@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "stock-backtester"
-version = "0.2.0"
+version = "0.3.0"
 description = "A versioned A-share daily warehouse and auditable portfolio backtester"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -12,6 +12,7 @@ license = { text = "MIT" }
 authors = [{ name = "stock-backtester contributors" }]
 dependencies = [
     "akshare>=1.16",
+    "baostock>=0.8.9",
     "numpy>=1.26",
     "pandas>=2.0",
     "pyarrow>=14.0",

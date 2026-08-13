@@ -26,7 +26,11 @@ data/
 ├── raw/
 │   ├── daily_unadjusted/provider=akshare/<symbol>.csv
 │   ├── provider=akshare/adjust=qfq/<symbol>.csv   # 兼容旧的前复权仓库
-│   └── reference/distributions/report=<date>.parquet
+│   └── reference/
+│       ├── distributions/report=<date>.parquet
+│       ├── rights/stock_pg_em.parquet
+│       ├── baostock_status/<symbol>_<range>.parquet
+│       └── baostock_index/index=<code>/query=<date>.parquet
 ├── processed/
 │   ├── daily_unadjusted/year=<year>/data.parquet
 │   └── daily/adjust=qfq/year=<year>/data.parquet
@@ -39,12 +43,16 @@ data/
 │   └── delistings.parquet
 ├── security_status/
 │   ├── history.parquet
+│   ├── baostock_flags.parquet
 │   └── szse_name_changes.parquet
 ├── index_membership/index=<code>/snapshot=<date>/data.parquet
 └── metadata/
     ├── manifest.json
     ├── manifests/daily_adjust=none.json
     ├── research_manifest.json
+    ├── security_status_manifest.json
+    ├── index_history_manifest.json
+    ├── research_audit.json
     ├── trading_calendar.parquet
     ├── coverage/adjust=<mode>/<symbol>.json
     ├── universe/<batch>.csv
@@ -67,13 +75,24 @@ data/
 - `unresolved`：尚无可靠的逐公司结算证据，默认拒绝猜测。
 
 退市整理期仍属于真实交易期，行情与成交量照常入库。`security_status/history.parquet` 用
-`effective_from`、`effective_to` 表达 ST、退市整理期、是否可交易、是否允许新买及当日涨跌停比例。
+`effective_from`、`effective_to` 表达 ST、退市整理期、是否可交易、是否允许新买，以及
+`price_limit_up_ratio` / `price_limit_down_ratio` 两个方向的当日涨跌停比例。旧的
+`price_limit_ratio` 作为兼容字段保留。
 
 ## 点时数据约束
 
 指数目录中的 `snapshot=<date>` 表示该份名单从哪天起可知。`index_members_as_of()` 只会返回查询日
 之前的最近快照；没有历史快照时会报错，不会把未来成员倒填。证券状态同样用有效期连接，不使用
 当前 ST 标记覆盖过去。
+
+`sync-index-history` 使用历史日期查询沪深300和中证500，并在每月首个交易日保存一份只从当天起
+可用的快照。该方案不会向过去泄漏未来名单，但可能到下月才反映月内临时调整；因此
+`history_complete=false`。中证1000的免费历史成分源仍未接入，不能把当前1000只成分倒填十年。
+
+`research_audit.json` 是 `audit-research` 的只读检查结果：缺少核心事实、字段或非法有效期属于
+`blocking_issues`；尚未解决的退市、点时覆盖缺口和“有成交但无法匹配”的复权记录属于
+`warnings`。只有前复权源存在的零成交停牌占位行会单独计数，不冒充可成交的不复权 K 线，也不
+作为数据缺失告警。审计报告不会替代原始 manifest，也不会自动篡改有问题的数据。
 
 ## 本地数据为什么不提交 Git
 

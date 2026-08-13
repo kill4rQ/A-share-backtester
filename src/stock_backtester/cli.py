@@ -17,8 +17,11 @@ from stock_backtester.data.migrations import repair_tencent_sz000_volume_units
 from stock_backtester.data.pipeline import run_download
 from stock_backtester.data.provider import AkShareProvider
 from stock_backtester.data.research import (
+    audit_research_data,
     load_corporate_actions,
     load_security_status,
+    sync_historical_index_membership,
+    sync_historical_security_flags,
     sync_research_facts,
 )
 from stock_backtester.data.warehouse import SymbolSyncResult, sync_daily_warehouse
@@ -140,6 +143,36 @@ def build_parser() -> argparse.ArgumentParser:
         help="需要保存当前点时快照的中证指数代码",
     )
 
+    historical_status = subparsers.add_parser(
+        "sync-security-status",
+        help="从 BaoStock 补齐沪深历史 ST 和停牌状态",
+    )
+    historical_status.add_argument("--output-dir", type=Path, default=Path("data"))
+    historical_status.add_argument("--start-date", type=_date_argument)
+    historical_status.add_argument("--end-date", type=_date_argument)
+    historical_status.add_argument("--years", type=int, default=10)
+    historical_status.add_argument(
+        "--workers", type=int, default=4, help="BaoStock 独立会话数（默认 4）"
+    )
+
+    index_history = subparsers.add_parser(
+        "sync-index-history",
+        help="从 BaoStock 保存沪深300/中证500月度点时历史成分",
+    )
+    index_history.add_argument("--output-dir", type=Path, default=Path("data"))
+    index_history.add_argument("--start-date", type=_date_argument)
+    index_history.add_argument("--end-date", type=_date_argument)
+    index_history.add_argument("--years", type=int, default=10)
+    index_history.add_argument(
+        "--index-codes", nargs="+", default=["000300", "000905"]
+    )
+
+    audit_research = subparsers.add_parser(
+        "audit-research",
+        help="只读审计本地研究事实的结构、覆盖和未解决项",
+    )
+    audit_research.add_argument("--output-dir", type=Path, default=Path("data"))
+
     repair_volume = subparsers.add_parser(
         "repair-tencent-volume",
         help="迁移旧腾讯适配器的深市 000 股票成交量单位",
@@ -194,7 +227,43 @@ def build_parser() -> argparse.ArgumentParser:
         "--slippage-bps",
         type=float,
         default=5.0,
-        help="单边滑点基点（默认 5bp）",
+        help="基础单边滑点基点（默认 5bp）",
+    )
+    backtest.add_argument(
+        "--slippage-model",
+        choices=("fixed", "volume_share", "square_root"),
+        default="square_root",
+        help="滑点模型（默认 square_root）",
+    )
+    backtest.add_argument(
+        "--max-participation-rate",
+        type=float,
+        default=0.025,
+        help="单日最多使用此前平均成交量的比例（默认 0.025）",
+    )
+    backtest.add_argument(
+        "--volume-lookback",
+        type=int,
+        default=20,
+        help="平均成交量回看交易日数（默认 20）",
+    )
+    backtest.add_argument(
+        "--price-impact",
+        type=float,
+        default=0.1,
+        help="volume_share 二次冲击系数（默认 0.1）",
+    )
+    backtest.add_argument(
+        "--square-root-impact-coefficient",
+        type=float,
+        default=0.5,
+        help="平方根冲击系数（默认 0.5）",
+    )
+    backtest.add_argument(
+        "--volatility-lookback",
+        type=int,
+        default=20,
+        help="日波动率回看交易日数（默认 20）",
     )
     backtest.add_argument(
         "--start-date",
@@ -253,6 +322,18 @@ def build_parser() -> argparse.ArgumentParser:
         help="未解决退市事件的处理；默认 strict 拒绝猜测",
     )
     backtest.add_argument(
+        "--rights-policy",
+        choices=("ignore", "subscribe_with_cash"),
+        default="ignore",
+        help="配股处理；默认 ignore，可选使用可用现金认购",
+    )
+    backtest.add_argument(
+        "--dividend-tax-policy",
+        choices=("none", "deferred_individual"),
+        default="deferred_individual",
+        help="红利税；默认按个人持有期在卖出时延后扣税",
+    )
+    backtest.add_argument(
         "--delisting-recovery-rate",
         type=float,
         default=0.0,
@@ -291,9 +372,29 @@ def build_parser() -> argparse.ArgumentParser:
     alpha001.add_argument("--lot-size", type=int, default=100)
     alpha001.add_argument("--slippage-bps", type=float, default=5.0)
     alpha001.add_argument(
+        "--slippage-model",
+        choices=("fixed", "volume_share", "square_root"),
+        default="square_root",
+    )
+    alpha001.add_argument("--max-participation-rate", type=float, default=0.025)
+    alpha001.add_argument("--volume-lookback", type=int, default=20)
+    alpha001.add_argument("--price-impact", type=float, default=0.1)
+    alpha001.add_argument("--square-root-impact-coefficient", type=float, default=0.5)
+    alpha001.add_argument("--volatility-lookback", type=int, default=20)
+    alpha001.add_argument(
         "--delisting-policy",
         choices=("strict", "zero", "recovery"),
         default="strict",
+    )
+    alpha001.add_argument(
+        "--rights-policy",
+        choices=("ignore", "subscribe_with_cash"),
+        default="ignore",
+    )
+    alpha001.add_argument(
+        "--dividend-tax-policy",
+        choices=("none", "deferred_individual"),
+        default="deferred_individual",
     )
     alpha001.add_argument("--delisting-recovery-rate", type=float, default=0.0)
     alpha001.add_argument("--research-root", type=Path, default=Path("data"))
@@ -326,11 +427,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                 args.output_dir,
                 start_date=start_date,
                 end_date=end_date,
+                workers=args.workers,
                 adjust=args.adjust,
                 symbols=args.symbols,
                 statuses=args.statuses,
                 include_delisted=args.include_delisted,
-                workers=args.workers,
                 retries=args.retries,
                 adopt_existing_coverage=args.adopt_existing_coverage,
                 provider_factory=lambda: AkShareProvider(
@@ -364,10 +465,69 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f"研究事实 Manifest：{result.manifest_path}")
             print(
                 f"复权因子 {result.adjustment_rows:,} 行，现金分红 {result.dividend_rows:,} 行，"
-                f"送转 {result.split_rows:,} 行，退市事件 {result.delisting_rows:,} 行，"
+                f"送转 {result.split_rows:,} 行，配股 {result.rights_rows:,} 行，"
+                f"退市事件 {result.delisting_rows:,} 行，"
                 f"证券状态 {result.status_rows:,} 行，指数成分 {result.index_rows:,} 行"
             )
             return 0
+
+        if args.command == "sync-security-status":
+            end_date = args.end_date or date.today()
+            if args.years <= 0:
+                raise StockBacktesterError("--years 必须大于零")
+            start_date = args.start_date or _years_before(end_date, args.years)
+            result = sync_historical_security_flags(
+                args.output_dir,
+                start_date=start_date,
+                end_date=end_date,
+                workers=args.workers,
+                progress=lambda completed, total, symbol, status: print(
+                    f"[{completed}/{total}] {symbol} {status}", flush=True
+                ),
+            )
+            print(
+                f"请求 {result.requested:,} 只，成功 {result.succeeded:,} 只，"
+                f"失败 {result.failed:,} 只；原始状态区间 {result.interval_rows:,} 行，"
+                f"合并规则后 {result.status_rows:,} 行"
+            )
+            print(f"证券状态 Manifest：{result.manifest_path}")
+            return 0 if result.failed == 0 else 2
+
+        if args.command == "sync-index-history":
+            end_date = args.end_date or date.today()
+            if args.years <= 0:
+                raise StockBacktesterError("--years 必须大于零")
+            start_date = args.start_date or _years_before(end_date, args.years)
+            result = sync_historical_index_membership(
+                args.output_dir,
+                start_date=start_date,
+                end_date=end_date,
+                index_codes=args.index_codes,
+                progress=lambda completed, total, code, query_date, status: print(
+                    f"[{completed}/{total}] {code} {query_date} {status}", flush=True
+                ),
+            )
+            print(
+                f"请求 {result.requested_snapshots:,} 个快照，"
+                f"成功 {result.succeeded_snapshots:,} 个，"
+                f"失败 {result.failed_snapshots:,} 个；"
+                f"累计成分记录 {result.membership_rows:,} 行"
+            )
+            print(f"指数历史 Manifest：{result.manifest_path}")
+            return 0 if result.failed_snapshots == 0 else 2
+
+        if args.command == "audit-research":
+            result = audit_research_data(args.output_dir)
+            print(f"研究事实审计：{result.report_path}")
+            print(
+                f"阻断问题 {len(result.blocking_issues)} 项，"
+                f"警告 {len(result.warnings)} 项"
+            )
+            for issue in result.blocking_issues:
+                print(f"[BLOCK] {issue}")
+            for warning in result.warnings:
+                print(f"[WARN] {warning}")
+            return 0 if not result.blocking_issues else 2
 
         if args.command == "repair-tencent-volume":
             result = repair_tencent_sz000_volume_units(args.output_dir)
@@ -434,6 +594,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                 commission_rate=args.commission_rate,
                 minimum_commission=args.minimum_commission,
                 slippage_bps=args.slippage_bps,
+                slippage_model=args.slippage_model,
+                max_participation_rate=args.max_participation_rate,
+                volume_lookback=args.volume_lookback,
+                price_impact=args.price_impact,
+                square_root_impact_coefficient=args.square_root_impact_coefficient,
+                volatility_lookback=args.volatility_lookback,
             )
             result = run_portfolio_backtest(
                 market,
@@ -444,6 +610,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 trading_calendar=calendar_data["date"],
                 corporate_actions=load_corporate_actions(args.research_root),
                 security_status=status,
+                rights_policy=args.rights_policy,
+                dividend_tax_policy=args.dividend_tax_policy,
                 delisting_policy=args.delisting_policy,
                 delisting_recovery_rate=args.delisting_recovery_rate,
             )
@@ -464,6 +632,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                     "price_mode": "qfq signal, unadjusted execution",
                     "delisting_policy": args.delisting_policy,
                     "delisting_recovery_rate": args.delisting_recovery_rate,
+                    "rights_policy": args.rights_policy,
+                    "dividend_tax_policy": args.dividend_tax_policy,
                 },
                 cost_model=cost_model,
                 output_root=args.output_root,
@@ -543,6 +713,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                 commission_rate=args.commission_rate,
                 minimum_commission=args.minimum_commission,
                 slippage_bps=args.slippage_bps,
+                slippage_model=args.slippage_model,
+                max_participation_rate=args.max_participation_rate,
+                volume_lookback=args.volume_lookback,
+                price_impact=args.price_impact,
+                square_root_impact_coefficient=args.square_root_impact_coefficient,
+                volatility_lookback=args.volatility_lookback,
             )
             trading_calendar: pd.Series | None = None
             if args.trading_calendar.is_file():
@@ -577,6 +753,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 trading_calendar=trading_calendar,
                 corporate_actions=corporate_actions,
                 security_status=security_status,
+                rights_policy=args.rights_policy,
+                dividend_tax_policy=args.dividend_tax_policy,
                 delisting_policy=args.delisting_policy,
                 delisting_recovery_rate=args.delisting_recovery_rate,
             )
@@ -631,6 +809,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                     ),
                     "delisting_policy": args.delisting_policy,
                     "delisting_recovery_rate": args.delisting_recovery_rate,
+                    "rights_policy": args.rights_policy,
+                    "dividend_tax_policy": args.dividend_tax_policy,
                 },
                 cost_model=cost_model,
                 output_root=args.output_root,
@@ -656,6 +836,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     print(f"最大回撤：{result.max_drawdown:.2%}")
     print(f"成交笔数：{result.trade_count}")
     print(f"被拒订单：{result.rejected_order_count}")
+    print(f"容量受限订单：{result.capacity_constrained_order_count}")
     print(f"显式费用：{result.total_explicit_fees:,.2f}")
     print(f"滑点成本：{result.total_slippage_cost:,.2f}")
     print(f"结果目录：{run_dir}")
