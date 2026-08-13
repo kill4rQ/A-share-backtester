@@ -1,287 +1,497 @@
 # A股量化回测平台
 
-一个从零学习 A 股数据工程和回测的 Python 项目。项目已包含可续传的日线数据仓库、数据版本与校验、
-多股只做多账户、A 股交易成本、次日开盘执行，以及每次回测的独立完整报告。
+一个基于 Python、AKShare、pandas 和 PyArrow 构建的 A 股日频量化研究项目。项目把行情采集、
+数据清洗、版本管理、策略信号、账户撮合和结果报告拆成独立模块，目标是让一次回测能够回答三个
+问题：使用了哪一版数据、按照什么交易规则执行、结果能否被复查。
 
-> 本项目用于学习和研究，不构成投资建议。AKShare 聚合公开数据源，接口和上游数据都可能
-> 变化；正式研究前应抽样核对，并使用成熟框架或另一数据源交叉验证。
+本项目当前专注于本地日线研究和多股票只做多回测，不连接券商账户，也不提供实盘交易。
 
-## 当前范围
+> 本项目仅用于学习和研究，不构成投资建议。AKShare 聚合公开数据源，上游接口和数据口径可能
+> 变化；正式研究前应抽样核对，并使用另一独立数据源交叉验证。
 
-- 从 AKShare 获取当前 A 股列表，并尽力合并沪深暂停/终止上市 A 股（排除 B 股）
-- 全量或增量下载日线；东财不可用时依次尝试带超时的腾讯兼容接口和新浪备用源
-- 单股失败会重试并记录，不会阻断后续股票
-- 每只股票保留一份可合并的供应商原始 CSV
-- processed 按年生成单个 Parquet，避免因子研究时读取几千个小文件
-- manifest 记录股票池快照、范围、复权方式、文件哈希和 `dataset_version`
-- 单独保存 A 股交易日历，并纳入 `dataset_version`
-- 多资产只做多账户，按目标权重分配资金，先卖后买
-- 信号在收盘后产生，下一市场交易日开盘执行
-- 印花税和过户费按历史日期分段，佣金和滑点可配置
-- 停牌/无流动性不成交，一字涨停不买、一字跌停不卖，被阻订单后续重试
-- 不复权真实成交价与复权因子分离；现金分红、送转和退市结算由独立事件驱动
-- 深市历史简称生成点时 ST/退市整理状态；沪市/北交所缺失部分明确标为不完整
-- 指数成分按观测日期存快照，没有历史快照时拒绝使用未来成员
-- 每次回测单独保存配置、数据/代码版本、逐日权益、订单、成交、持仓、汇总和收益图
-- Alpha101 Alpha#1 的点时横截面计算、IC/分组评价和只做多组合映射
+## 项目基于什么
 
-项目仍不是券商级撮合器，也不包含 Django、CTP 或实盘交易。详细成交假设见
-[`docs/backtest-assumptions.md`](docs/backtest-assumptions.md)。
+- **Python 3.10+**：项目语言和命令行入口。
+- **AKShare**：股票列表、交易日、日线及部分公司行为等公开数据接口。
+- **pandas / NumPy**：表格清洗、时间序列和横截面计算。
+- **PyArrow / Parquet**：按年度保存全市场行情，减少反复读取几千个小文件的开销。
+- **matplotlib**：生成策略、大盘、超额收益和回撤图。
+- **pytest / Ruff**：自动测试与静态代码检查。
 
-## 项目结构
+核心设计不是把某个策略写死在引擎中，而是让策略只负责产生目标权重：
 
 ```text
-stock-backtester/
-├── docs/
-│   └── backtest-assumptions.md
-├── src/stock_backtester/
-│   ├── cli.py
-│   ├── config.py
-│   ├── backtest.py             # 早期单股回测，保留兼容
-│   ├── portfolio.py            # 多资产账户和订单执行
-│   ├── market_rules.py         # 印花税、过户费、佣金、滑点
-│   ├── reporting.py            # 结果目录和收益图
-│   ├── strategies/
-│   │   ├── alpha101.py            # Alpha#1 因子、点时过滤和横截面评价
-│   │   └── moving_average.py
-│   └── data/
-│       ├── calendar.py
-│       ├── cleaning.py
-│       ├── pipeline.py         # 第一阶段配置式单批下载
-│       ├── provider.py
-│       ├── research.py         # 复权因子、公司行为、状态和指数快照
-│       ├── universe.py         # 当前＋退市股票池
-│       ├── validation.py
-│       └── warehouse.py        # 可续传仓库和年度 Parquet
-├── tests/
-├── config.example.yaml
-├── pyproject.toml
-└── README.md
+策略输入：历史上当时可知的数据
+策略输出：date + symbol + target_weight
+                    │
+                    ▼
+组合与撮合引擎：交易日、现金、持仓、费用、涨跌停、公司行为
+                    │
+                    ▼
+审计报告：配置、数据版本、订单、成交、持仓、净值和文件哈希
 ```
 
-## 环境准备
+## 快速开始
 
-推荐 Python 3.11（项目最低支持 3.10）。不要把虚拟环境提交到 Git。
+### 1. 安装
+
+推荐在独立虚拟环境中安装。以下命令适用于 macOS 和 Linux：
 
 ```bash
-python3.11 -m venv .venv
-source .venv/bin/activate       # Windows PowerShell: .venv\Scripts\Activate.ps1
+git clone git@github.com:kill4rQ/A-share-backtester.git
+cd A-share-backtester
+
+python3 -m venv .venv
+source .venv/bin/activate
 python -m pip install --upgrade pip
 python -m pip install -e ".[dev]"
 ```
 
-## 同步十年全市场日线
+Windows PowerShell 激活命令为：
 
-`sync-daily` 在未指定股票时获取全部目标股票。默认回溯十年、前复权、4 并发、单股失败重试两次。
-
-```bash
-stock-backtester sync-daily --output-dir data --years 10
+```powershell
+.venv\Scripts\Activate.ps1
 ```
 
-指定精确范围：
+安装后可以查看全部命令：
+
+```bash
+stock-backtester --help
+```
+
+也可以始终使用等价写法：
+
+```bash
+python -m stock_backtester --help
+```
+
+### 2. 准备回测数据
+
+正式回测使用两套价格：前复权行情负责计算信号，不复权行情负责模拟真实成交。首次准备十年日线：
+
+```bash
+# 前复权：用于均线、动量、收益率和因子计算
+stock-backtester sync-daily \
+  --output-dir data \
+  --years 10 \
+  --adjust qfq
+
+# 不复权：用于真实价格撮合、股数、费用和公司行为
+stock-backtester sync-daily \
+  --output-dir data \
+  --years 10 \
+  --adjust none
+
+# 构建复权因子、公司行为、证券状态和指数成分快照
+stock-backtester sync-research \
+  --output-dir data \
+  --years 10
+```
+
+同步任务会逐只股票记录覆盖范围。再次运行相同命令时，会复用已有数据并更新需要补充的区间；
+单只股票失败会重试和记录，不会阻断后续股票。全市场十年数据可能占用数 GB，本地 `data/` 已被
+Git 忽略，应独立备份。
+
+如果只想先验证流程，可以限制股票和日期：
 
 ```bash
 stock-backtester sync-daily \
   --output-dir data \
-  --start-date 2016-08-10 \
-  --end-date 2026-08-10 \
+  --start-date 2020-01-01 \
+  --end-date 2025-12-31 \
   --adjust qfq \
-  --include-delisted \
-  --workers 8 \
-  --retries 2 \
-  --request-timeout 15
+  --symbols 000001 600519
 ```
 
-再次运行会读取本地覆盖范围，对需要更新的股票只回溯 14 天并合并去重。失败清单保存在
-`metadata/validation/`，命令在存在失败时返回退出码 2，但会继续完成其他股票。
-已知上市/退市日的股票会将单股请求范围限制在该存续区间内。
-`--no-sina-fallback` 可用于已尝试过备用源后的最终快速重建，避免上游无超时请求无限等待。
-coverage 记录每只股票已成功请求的范围，不用“最后一根 K 线”猜测停牌股的数据完整性。
-用 `--symbols` 补抓少量股票时只更新这些股票的 raw；年度 Parquet 仍从仓库内全部 raw 重建。
+### 3. 运行一次回测
 
-前复权仓库结构：
+仓库内的双均线是最小的端到端示例，用来演示“信号 → 目标权重 → 撮合 → 报告”，并不限制引擎
+只能运行均线策略：
+
+```bash
+stock-backtester backtest-ma \
+  --start-date 2020-01-01 \
+  --end-date 2025-12-31 \
+  --short-window 20 \
+  --long-window 60 \
+  --initial-cash 1000000 \
+  --slippage-bps 5 \
+  --delisting-policy zero
+```
+
+默认读取：
+
+```text
+信号行情：data/processed/daily/adjust=qfq/
+成交行情：data/processed/daily_unadjusted/
+公司行为：data/corporate_actions/
+证券状态：data/security_status/history.parquet
+交易日历：data/metadata/trading_calendar.parquet
+结果目录：backtests/
+```
+
+`zero` 表示遇到尚未查明最终结算方式的退市持仓时，采用归零的悲观压力测试假设。正式研究建议
+使用默认的 `strict`；它会在事实不足时停止回测，避免悄悄编造结算结果。
+
+回测结束后，终端会打印本次独立结果目录，例如：
+
+```text
+backtests/double-moving-average/20260811T192037Z_19dbe8b3/
+```
+
+## 如何接入自己的策略
+
+策略文件放在 `src/stock_backtester/strategies/`。策略不直接修改现金或持仓，只根据历史数据返回
+目标权重表：
+
+| 字段 | 含义 |
+|---|---|
+| `date` | 信号产生日；引擎最早在下一交易日开盘执行 |
+| `symbol` | 六位证券代码 |
+| `target_weight` | 目标账户权重；当前引擎只做多，单日合计不能超过 1 |
+
+最小接口形态：
+
+```python
+import pandas as pd
+
+
+def my_strategy_target_weights(adjusted_data: pd.DataFrame) -> pd.DataFrame:
+    # 只能使用当前 date 及之前已经知道的数据计算信号
+    # 返回完整的目标组合；新目标中没有出现的旧持仓会被降到 0
+    ...
+    return targets[["date", "symbol", "target_weight"]]
+```
+
+可以参考 `strategies/moving_average.py` 中的目标权重实现。通用执行接口是：
+
+```python
+result = run_portfolio_backtest(
+    market_data=unadjusted_market,
+    target_weights=targets,
+    corporate_actions=actions,
+    security_status=status,
+    cost_model=cost_model,
+)
+
+run_dir = save_portfolio_backtest(
+    result,
+    strategy_name="my-strategy",
+    strategy_parameters=parameters,
+    cost_model=cost_model,
+    benchmark=benchmark,
+)
+```
+
+如果希望像 `backtest-ma` 一样从终端调用新策略，需要在 `cli.py` 注册参数和调用入口。这一步只负责
+把终端参数连接到策略函数，不需要修改 `portfolio.py`、`market_rules.py` 或 `reporting.py`。当前版本
+尚未实现自动发现任意策略文件的插件机制。
+
+## 数据处理流程
+
+数据只在同步和建仓阶段清洗，不会在每次回测时重新下载或重新清洗：
+
+```text
+AKShare / 备用公开接口
+        │
+        ▼
+供应商原始 CSV                         raw/
+        │
+        ├── 中文字段映射、代码补零、类型转换、日期排序
+        ├── 空值、重复日期、OHLC、价格和成交量校验
+        ▼
+年度 Parquet                           processed/
+        │
+        ├── 前复权序列 ──────────────► 策略信号
+        ├── 不复权序列 ──────────────► 订单撮合与收盘估值
+        └── 两者配对 ────────────────► 复权因子
+                                            │
+公司行为、证券状态、交易日历 ───────────────┘
+        │
+        ▼
+回测账户与独立结果目录
+```
+
+### 为什么同时保存前复权和不复权
+
+| 使用场景 | 价格口径 | 原因 |
+|---|---|---|
+| 均线、动量、收益率、横截面因子 | 前复权 | 减少分红送转造成的机械价格跳变 |
+| 开盘成交、可买股数、整手约束 | 不复权 | 保留当时市场真正可成交的价格 |
+| 佣金、印花税、过户费、滑点 | 不复权 | 费用必须基于真实成交金额 |
+| 涨跌停判断 | 不复权 | 涨跌停价相对于真实前收盘价计算 |
+| 分红、送转、换股和退市结算 | 不复权＋公司行为 | 显式改变现金或持股数量，避免重复计入收益 |
+
+### 日线核心字段
+
+年度行情 Parquet 保持统一字段：
+
+| 字段 | 含义 |
+|---|---|
+| `date` | 交易日期 |
+| `symbol` | 六位证券代码 |
+| `open` / `high` / `low` / `close` | 开、高、低、收盘价 |
+| `volume` | 成交量 |
+| `amount` | 成交额 |
+
+股票名称、上市/退市日期、ST 状态和指数成分不直接复制到每一根 K 线，而是按快照或有效期单独保存，
+防止把今天看到的状态错误地倒填到历史。
+
+## 本地数据仓库结构
 
 ```text
 data/
 ├── raw/
-│   └── provider=akshare/
-│       └── adjust=qfq/
-│           ├── 000001.csv
-│           └── ...
+│   ├── provider=akshare/adjust=qfq/<symbol>.csv
+│   ├── daily_unadjusted/provider=akshare/<symbol>.csv
+│   └── reference/distributions/report=<date>.parquet
 ├── processed/
-│   └── daily/
-│       └── adjust=qfq/
-│           ├── year=2016/data.parquet
-│           ├── year=2017/data.parquet
-│           └── ...
-└── metadata/
-    ├── manifest.json
-    ├── trading_calendar.parquet
-    ├── coverage/adjust=qfq/<symbol>.json
-    ├── universe/<batch>.csv
-    └── validation/<batch>.json
-```
-
-`data/` 是本地数据仓库，已被 Git 忽略。需要另行备份，不能把 Git 当成行情数据备份。
-
-## 不复权事实仓库和研究事实
-
-真实撮合与公司行为应使用不复权价格。先同步全市场不复权日线，再构建派生事实：
-
-```bash
-stock-backtester sync-daily \
-  --output-dir data \
-  --start-date 2016-08-10 \
-  --end-date 2026-08-10 \
-  --adjust none \
-  --include-delisted
-
-stock-backtester sync-research \
-  --output-dir data \
-  --start-date 2016-08-10 \
-  --end-date 2026-08-10
-```
-
-研究事实结构为：
-
-```text
-data/
-├── raw/daily_unadjusted/provider=akshare/
-├── processed/daily_unadjusted/year=<year>/data.parquet
-├── factors/adjustment/year=<year>/data.parquet
+│   ├── daily/adjust=qfq/year=<year>/data.parquet
+│   └── daily_unadjusted/year=<year>/data.parquet
+├── factors/
+│   └── adjustment/year=<year>/data.parquet
 ├── corporate_actions/
 │   ├── dividends.parquet
 │   ├── splits.parquet
 │   ├── rights.parquet
 │   ├── mergers.parquet
 │   └── delistings.parquet
-├── security_status/history.parquet
-├── index_membership/index=<code>/snapshot=<date>/data.parquet
-└── metadata/research_manifest.json
+├── security_status/
+│   ├── history.parquet
+│   └── szse_name_changes.parquet
+├── index_membership/
+│   └── index=<code>/snapshot=<date>/data.parquet
+└── metadata/
+    ├── manifest.json
+    ├── manifests/daily_adjust=none.json
+    ├── research_manifest.json
+    ├── trading_calendar.parquet
+    ├── coverage/adjust=<mode>/<symbol>.json
+    ├── universe/<batch>.csv
+    └── validation/<batch>.json
 ```
 
-分红报告期原始响应也按期缓存，后续更新不会重复下载完整十年。244 只历史退市股的终止交易前
-日线已经可以通过腾讯兼容备用源补齐；但最终现金收购、换股、清算或转板必须依赖逐公司事件证据。
-无法确认时保存为 `unresolved`，不会一律假设归零。字段、manifest 和点时约束见
-[`docs/data-model.md`](docs/data-model.md)。
+- `raw/` 保存供应商返回的原始事实，便于排查和重新构建。
+- `processed/` 是回测直接读取的标准化年度分区。
+- `factors/adjustment/` 保存 `qfq_close / unadjusted_close` 派生的逐日复权因子。
+- `corporate_actions/` 保存会改变现金、股数或证券代码的事件。
+- `security_status/` 用生效区间描述 ST、退市整理、可交易性和涨跌停比例。
+- `index_membership/` 按观测日期保存成分快照；没有当时快照时拒绝使用未来名单。
+- `metadata/` 保存股票池、交易日历、单股覆盖范围、校验报告和数据版本。
 
-旧版腾讯兼容代码曾将深市 `000xxx` 股票误当成指数，导致成交量少 100 倍。已有旧 coverage 时可
-运行一次显式迁移；它先用成交额/不复权对照确认单位，只改旧接口文件，并输出迁移报告：
+`manifest.json` 不是行情文件。它记录请求范围、供应商、股票池、年度文件行数、SHA-256 和
+`dataset_version`，用于确认两次回测是否使用了同一份数据。研究事实使用独立的
+`research_version`。完整字段见 [`docs/data-model.md`](docs/data-model.md)。
 
-```bash
-stock-backtester repair-tencent-volume --output-dir data
-```
-
-## 数据字段
-
-年度 Parquet 的稳定核心字段为：`date`、`symbol`、`open`、`high`、`low`、`close`、
-`volume`、`amount`。股票名称、交易所、当前/退市状态单独保存在 universe 快照，避免将当前名称
-伪装成历史点时状态。
-
-## 双均线回测和结果
-
-策略在每日收盘后比较短期和长期均线。对多只股票使用时，所有处于多头状态的股票等权；信号在下一
-个市场交易日开盘执行。
-
-```bash
-stock-backtester backtest-ma \
-  --adjusted-data data/processed/daily/adjust=qfq \
-  --unadjusted-data data/processed/daily_unadjusted \
-  --start-date 2020-01-01 \
-  --end-date 2025-12-31 \
-  --short-window 20 \
-  --long-window 60 \
-  --initial-cash 100000 \
-  --slippage-bps 5
-```
-
-读取年度仓库时，`--data` 也可以指向包含 Parquet 的数据集目录。每次运行会创建独立目录：
+## 项目文件结构
 
 ```text
-backtests/
-└── double-moving-average/
-    └── <UTC时间>_<参数哈希>/
-        ├── config.json
-        ├── summary.json
-        ├── daily.csv
-        ├── daily.parquet
-        ├── daily_readable.txt
-        ├── orders.csv
-        ├── trades.csv
-        ├── corporate_actions.csv
-        ├── positions.parquet
-        ├── equity_curve.png
-        └── artifacts.json
+A-share-backtester/
+├── src/stock_backtester/
+│   ├── __init__.py                 # Python 包信息和版本
+│   ├── __main__.py                 # python -m stock_backtester 入口
+│   ├── cli.py                      # 终端命令、参数解析和工作流连接
+│   ├── config.py                   # YAML 配置读取与校验
+│   ├── backtest.py                 # Parquet 区间读取及早期单股接口
+│   ├── portfolio.py                # 多股票账户、目标权重和逐日撮合
+│   ├── market_rules.py             # A股费用和滑点模型
+│   ├── reporting.py                # 结果保存、收益图和文件哈希
+│   ├── exceptions.py               # 项目统一业务异常
+│   ├── strategies/
+│   │   ├── moving_average.py       # 示例：双均线目标权重
+│   │   ├── alpha101.py             # 示例：横截面因子计算
+│   │   └── benchmarks.py           # 默认全市场等权基准
+│   └── data/
+│       ├── provider.py             # AKShare及备用行情接口适配
+│       ├── universe.py             # 当前及历史退市A股股票池
+│       ├── calendar.py             # 市场交易日历
+│       ├── cleaning.py             # 字段、类型和排序标准化
+│       ├── validation.py           # 行情质量检查和结构化报告
+│       ├── warehouse.py            # 全量/增量同步和年度Parquet
+│       ├── research.py             # 复权因子、公司行为、状态和指数快照
+│       ├── pipeline.py             # YAML驱动的小批量下载入口
+│       └── migrations.py           # 有证据约束的历史数据修复
+├── tests/                          # 数据、费用、撮合、策略和报告测试
+├── docs/
+│   ├── data-model.md               # 数据事实、版本和点时约束
+│   └── backtest-assumptions.md     # 成交规则、依据和已知限制
+├── config.example.yaml             # 小批量下载示例配置
+├── pyproject.toml                  # 依赖、命令入口、pytest和Ruff配置
+├── .gitignore                      # 本地数据、环境、缓存和结果忽略规则
+├── LICENSE                         # MIT许可证
+└── README.md
 ```
 
-- `daily` 记录每日现金、市值、权益、当日/累计收益、回撤、换手、费用和被拒订单。
-- `daily_readable.txt` 是金额、百分比已格式化并按列对齐的人类阅读版本；精确计算仍以
-  `daily.csv/parquet` 为准。
-- `orders` 记录所有下单意图，包括因停牌、无流动性或一字板被拒的订单。
-- `trades` 记录真正成交的价格、股数、佣金、印花税、过户费和滑点。
-- `corporate_actions` 记录本次回测实际遇到的分红、送转、换股和退市结算。
-- `positions` 记录每日每只持仓的股数、市值和权重。
-- `equity_curve.png` 上图固定画策略累计收益、市场累计收益和相对财富口径的超额收益三条线，
-  下图画策略回撤。未传 `--benchmark-data` 时使用可观测A股全市场每日等权基准；该基准不是沪深300。
-- `artifacts.json` 记录本次输出中每个文件的字节数、行数和 SHA-256，可用于检查文件是否被改动。
+## 回测引擎如何处理数据
 
-`backtests/` 同样被 Git 忽略，不会把大量实验产物提交到代码仓库。
+### 1. 信号与未来数据
 
-默认双数据模式使用前复权收盘价产生信号，使用不复权 OHLCV 在下一交易日开盘撮合，并应用分红、
-送转、换股和退市事件。`--data` 与 `--price-mode` 仅保留给旧的单文件实验；正式研究不建议使用。
+策略在交易日收盘后使用当时及之前可知的数据生成目标权重。引擎用交易日历寻找下一个市场交易日，
+最早在下一交易日开盘执行，避免用当天收盘后才知道的信号在当天成交。
 
-兼容旧的单数据模式：
+### 2. 目标组合与账户
 
-```bash
-stock-backtester backtest-ma \
-  --data data/processed/daily_unadjusted \
-  --price-mode unadjusted \
-  --research-root data \
-  --delisting-policy strict
+- 当前账户只做多，不接受负权重，目标权重合计不能超过 100%。
+- 每次新目标被视为完整组合；旧持仓中未出现在新目标里的股票目标为零。
+- 按开盘时账户权益计算目标股数，买入数量按 100 股整手向下取整。
+- 调仓先卖后买，卖出资金可用于同日后续买入。
+- 日频信号下一交易日执行，因此不会在同一天卖出当天买入的股票。
+
+### 3. 交易可执行性
+
+每笔订单按当日证券状态和不复权行情检查：
+
+- 停牌、成交量为零或成交额为零：不成交。
+- 缺少当日行情：不成交，持仓继续用最后已知收盘价估值。
+- 一字涨停：拒绝买入；一字跌停：拒绝卖出。
+- ST、退市整理期和不同板块使用当时有效的涨跌停比例。
+- 临时拒绝的订单会在后续市场交易日重试，直到成交或被新目标替换。
+
+日线没有委托队列信息，因此非一字板默认可以按开盘价加滑点成交；这对大额资金可能偏乐观。
+
+### 4. 费用与滑点
+
+默认费用模型为：
+
+| 项目 | 默认处理 |
+|---|---|
+| 佣金 | 买卖双边万分之三，每笔最低 5 元，可配置 |
+| 印花税 | 仅卖出收取；按历史日期区分 0.1% 与 0.05% |
+| 过户费 | 买卖双边收取，按历史日期和市场区分费率 |
+| 滑点 | 单边 5 bp；买入价上调、卖出价下调，可配置 |
+
+具体费率依据和日期见 [`docs/backtest-assumptions.md`](docs/backtest-assumptions.md)。
+
+### 5. 公司行为与退市
+
+公司行为在事件日开盘撮合前处理：现金分红进入账户现金，送转增加持股，现金收购按证据价格结算，
+吸收合并按比例换成新股票。退市整理期仍使用真实行情和流动性；最后交易日后不制造虚假成交。
+
+无法确认最终结算方式时保存为 `unresolved`：
+
+- `strict`：默认中止，要求补充事实。
+- `zero`：显式假设持仓归零，用于悲观压力测试。
+- `recovery`：按指定回收率结算，用于敏感性分析。
+
+### 6. 每日估值与基准
+
+每日收盘后计算现金、持仓市值、账户权益、当日收益、累计收益、换手率和回撤。未传入独立指数行情
+时，默认大盘基准是“当时可观测A股的每日等权组合”，不是沪深300；可以通过
+`--benchmark-data` 指定单一指数 Parquet。
+
+超额累计收益采用相对财富口径：
+
+```text
+超额累计收益 = 策略归一化净值 ÷ 大盘归一化净值 - 1
 ```
 
-`strict` 是默认值：持有 `unresolved` 退市股时会报错，要求先补证据。`zero` 和 `recovery` 是显式
-压力测试假设，不代表真实结算。前复权输入必须使用 `--price-mode adjusted`，否则会重复计算分红送转。
+## 回测结果与解读
 
-## Alpha101 Alpha#1 横截面回测
+每次运行保存在独立目录，不覆盖历史实验：
 
-Alpha#1 按论文公式使用当日及历史数据计算分数。论文没有指定本项目的仓位构建方式，
-因此这里明确映射为：每日选分数位于最高 10% 阈值以上的所有股票（并列整体纳入）、等权只做多、
-下一交易日开盘执行。信号用前复权价，成交用不复权价并处理公司行为、交易费用和滑点。
-
-```bash
-stock-backtester backtest-alpha001 \
-  --start-date 2020-01-01 \
-  --end-date 2025-12-31 \
-  --top-fraction 0.10 \
-  --minimum-universe 100 \
-  --initial-cash 100000000 \
-  --slippage-bps 5 \
-  --delisting-policy zero
+```text
+backtests/<strategy>/<UTC时间>_<参数哈希>/
+├── config.json
+├── summary.json
+├── daily.csv
+├── daily.parquet
+├── daily_readable.txt
+├── orders.csv
+├── trades.csv
+├── positions.parquet
+├── corporate_actions.csv
+├── equity_curve.png
+└── artifacts.json
 ```
 
-`zero` 仅用于当前退市结算仍有未解决事件时的悲观压力测试。结果目录除通用账户文件外，还保存
-`factor_daily.csv/parquet` 和 `factor_values.parquet`，分别记录每日 IC/分组收益与实际入选的因子值。
+### 先看哪几个文件
 
-## 测试和代码检查
+1. **`config.json`**：策略参数、费用模型、信号/成交数据版本、研究事实版本、Git commit 和工作区
+   是否干净。它回答“这次实验究竟用了什么”。
+2. **`summary.json`**：总收益、年化收益、波动率、夏普、最大回撤、费用、大盘与超额收益。
+3. **`equity_curve.png`**：上图显示策略累计收益、大盘累计收益和超额累计收益，下图显示策略回撤。
+4. **`daily_readable.txt`**：金额与百分比已经格式化并按列对齐，适合直接阅读。
+5. **`orders.csv` / `trades.csv`**：分别回答“想交易什么”和“最终成交了什么”。
+
+### 汇总指标
+
+| 指标 | 解读 |
+|---|---|
+| `total_return` | 期末权益相对初始资金的总收益 |
+| `annualized_return` | 按实际回测天数复合年化后的收益 |
+| `annualized_volatility` | 日收益标准差乘以 `√252` |
+| `sharpe_ratio` | 当前按无风险利率为 0 计算的年化夏普 |
+| `max_drawdown` | 净值相对历史最高点的最大跌幅 |
+| `benchmark_total_return` | 同期市场基准总收益 |
+| `excess_total_return` | 策略净值相对基准净值的最终超额收益 |
+| `total_explicit_fees` | 佣金、印花税和过户费合计 |
+| `total_slippage_cost` | 滑点导致的估算成本 |
+| `trade_count` | 实际成交笔数 |
+| `rejected_order_count` | 因停牌、一字板、缺行情等未成交的订单次数 |
+
+不能只看总收益。至少同时检查最大回撤、换手率、费用、被拒订单、大盘收益和超额收益。高收益如果
+伴随极高换手和费用，可能只是不可执行的信号映射；大量 `missing_bar` 或退市假设也可能改变结论。
+
+### 逐日账户字段
+
+`daily.csv/parquet` 保留精确数值，主要字段包括：
+
+| 字段 | 含义 |
+|---|---|
+| `cash` | 当日撮合和公司行为处理后的现金 |
+| `market_value` | 按当日收盘价计算的持仓市值 |
+| `equity` | 现金加持仓市值 |
+| `daily_return` | 相对上一交易日的账户收益 |
+| `cumulative_return` | 相对初始资金的累计收益 |
+| `turnover` | 当日成交总额除以上一日权益 |
+| `explicit_fees` | 当日佣金、印花税和过户费 |
+| `slippage_cost` | 当日滑点成本 |
+| `drawdown` | 相对历史最高权益的回撤 |
+| `benchmark_cumulative_return` | 大盘累计收益 |
+| `excess_cumulative_return` | 相对财富口径的累计超额收益 |
+
+### 订单拒绝原因
+
+`orders.csv` 中常见的 `reason`：
+
+| 原因 | 含义 |
+|---|---|
+| `missing_bar` | 该股票当日没有行情 |
+| `suspended_or_no_liquidity` | 停牌或成交量/成交额为零 |
+| `one_price_limit_board` | 对应方向的一字涨跌停 |
+| `security_not_tradable` | 点时证券状态不允许交易 |
+| `security_not_eligible_for_buy` | 允许持有或卖出，但不允许新买 |
+| `insufficient_cash_or_below_lot` | 现金不足或数量不足一手 |
+| `terminal_security` | 已进入最终公司行为结算，不再接受普通订单 |
+
+`artifacts.json` 记录每个结果文件的字节数、行数和 SHA-256。可以用它检查文件后来是否被改动；
+它与 `config.json` 中的数据版本和代码版本一起构成最小审计链。
+
+## 测试
 
 ```bash
 python -m pytest
 python -m ruff check .
 ```
 
-单元测试使用内存数据和 fake provider，不依赖 AKShare 网络服务。真实全量下载是单独的运行任务。
+测试覆盖数据清洗、校验、供应商回退、年度仓库、历史费用、涨跌停、公司行为、多股票账户、基准和
+报告输出。单元测试使用内存数据和 fake provider，不依赖外部行情网络。
 
-## Git 安全约定
+测试通过表示代码符合已经写下来的规则，不代表数据事实完整，也不代表策略具有未来收益。
 
-以下内容不会提交：真实 `config.yaml`、`.env`、虚拟环境、`data/`、`backtests/`、日志、测试缓存和
-编辑器配置。示例配置中不得放密码或 Token。
+## 已知限制
 
-## 下一步优先级
+- 当前是日频、只做多、目标权重驱动的研究引擎，不支持做空、融资融券、期货或实盘交易。
+- 非一字板按开盘价加固定滑点成交，尚未建立盘口排队和成交额参与率模型。
+- 沪市和北交所的完整历史 ST、暂停上市及无价格限制日覆盖仍不完整。
+- 部分历史退市事件的现金收购、换股、清算或转板结论仍为 `unresolved`。
+- 配股认购、红利税、零碎股和完整公告修订版本尚未实现。
+- 指数成分快照遵守点时读取，但完整历史调入调出序列仍需补充。
 
-1. 用公告或合规事件库逐一确认 244 只退市股的最终结算类型，不凭价格猜测。
-2. 补齐沪市/北交所历史 ST、暂停上市和无价格限制日，并交叉核验深市简称历史。
-3. 补齐中证指数历史调入调出、点时行业分类和公告修订版本。
-4. 接入配股认购、红利税、零碎股和更完整的换股/吸收合并事件。
-5. 用成交额参与率、波动率和买卖价差替代固定 5 bp 滑点，增加容量约束。
-6. 完成事实覆盖率门禁后，再跑全市场双均线与横截面因子研究。
+这些限制会直接影响可交易性和收益，不应只作为文档备注。正式研究前请阅读
+[`docs/backtest-assumptions.md`](docs/backtest-assumptions.md) 和
+[`docs/data-model.md`](docs/data-model.md)。
+
+## 许可证
+
+本项目采用 [MIT License](LICENSE)。
