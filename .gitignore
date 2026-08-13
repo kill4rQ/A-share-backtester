@@ -15,6 +15,9 @@ venv/
 config.yaml
 config.local.yaml
 
+# Local proprietary strategies (never publish to GitHub)
+/private_strategies/
+
 # Generated market data and logs
 /data/
 /backtests/

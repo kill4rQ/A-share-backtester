@@ -141,8 +141,11 @@ backtests/double-moving-average/20260811T192037Z_19dbe8b3/
 
 ## 如何接入自己的策略
 
-策略文件放在 `src/stock_backtester/strategies/`。策略不直接修改现金或持仓，只根据历史数据返回
-目标权重表：
+准备公开的示例策略放在 `src/stock_backtester/strategies/`。个人研究或不希望上传 GitHub 的策略放在
+仓库根目录的 `private_strategies/`；该目录已整体加入 `.gitignore`，只保留在本机。Git 不会备份这些
+私有文件，因此应另行保存私有备份，也不要使用 `git add -f` 强制提交。
+
+无论放在哪个目录，策略都不直接修改现金或持仓，只根据历史数据返回目标权重表：
 
 | 字段 | 含义 |
 |---|---|
@@ -163,7 +166,8 @@ def my_strategy_target_weights(adjusted_data: pd.DataFrame) -> pd.DataFrame:
     return targets[["date", "symbol", "target_weight"]]
 ```
 
-可以参考 `strategies/moving_average.py` 中的目标权重实现。通用执行接口是：
+可以参考 `strategies/moving_average.py` 中的目标权重实现；本地私有目录中也提供了不上传的
+`strategy_template.py`。通用执行接口是：
 
 ```python
 result = run_portfolio_backtest(
@@ -183,9 +187,10 @@ run_dir = save_portfolio_backtest(
 )
 ```
 
-如果希望像 `backtest-ma` 一样从终端调用新策略，需要在 `cli.py` 注册参数和调用入口。这一步只负责
-把终端参数连接到策略函数，不需要修改 `portfolio.py`、`market_rules.py` 或 `reporting.py`。当前版本
-尚未实现自动发现任意策略文件的插件机制。
+如果希望像 `backtest-ma` 一样从终端调用公开策略，需要在 `cli.py` 注册参数和调用入口。这一步只负责
+把终端参数连接到策略函数，不需要修改 `portfolio.py`、`market_rules.py` 或 `reporting.py`。私有策略则
+应使用 `private_strategies/` 中的本地运行脚本，避免在受 Git 跟踪的 `cli.py` 中暴露策略名称或导入路径。
+当前版本尚未实现自动发现任意策略文件的插件机制。
 
 ## 数据处理流程
 
