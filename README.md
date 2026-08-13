@@ -185,7 +185,10 @@ stock-backtester repair-tencent-volume --output-dir data
 
 ```bash
 stock-backtester backtest-ma \
-  --data data/processed/000001_20200101_20241231_qfq.parquet \
+  --adjusted-data data/processed/daily/adjust=qfq \
+  --unadjusted-data data/processed/daily_unadjusted \
+  --start-date 2020-01-01 \
+  --end-date 2025-12-31 \
   --short-window 20 \
   --long-window 60 \
   --initial-cash 100000 \
@@ -202,23 +205,32 @@ backtests/
         ├── summary.json
         ├── daily.csv
         ├── daily.parquet
+        ├── daily_readable.txt
         ├── orders.csv
         ├── trades.csv
         ├── corporate_actions.csv
         ├── positions.parquet
-        └── equity_curve.png
+        ├── equity_curve.png
+        └── artifacts.json
 ```
 
 - `daily` 记录每日现金、市值、权益、当日/累计收益、回撤、换手、费用和被拒订单。
+- `daily_readable.txt` 是金额、百分比已格式化并按列对齐的人类阅读版本；精确计算仍以
+  `daily.csv/parquet` 为准。
 - `orders` 记录所有下单意图，包括因停牌、无流动性或一字板被拒的订单。
 - `trades` 记录真正成交的价格、股数、佣金、印花税、过户费和滑点。
 - `corporate_actions` 记录本次回测实际遇到的分红、送转、换股和退市结算。
 - `positions` 记录每日每只持仓的股数、市值和权重。
-- `equity_curve.png` 同时画策略/可选基准的归一化权益和回撤。
+- `equity_curve.png` 上图固定画策略累计收益、市场累计收益和相对财富口径的超额收益三条线，
+  下图画策略回撤。未传 `--benchmark-data` 时使用可观测A股全市场每日等权基准；该基准不是沪深300。
+- `artifacts.json` 记录本次输出中每个文件的字节数、行数和 SHA-256，可用于检查文件是否被改动。
 
 `backtests/` 同样被 Git 忽略，不会把大量实验产物提交到代码仓库。
 
-使用真实不复权价格和公司行为：
+默认双数据模式使用前复权收盘价产生信号，使用不复权 OHLCV 在下一交易日开盘撮合，并应用分红、
+送转、换股和退市事件。`--data` 与 `--price-mode` 仅保留给旧的单文件实验；正式研究不建议使用。
+
+兼容旧的单数据模式：
 
 ```bash
 stock-backtester backtest-ma \

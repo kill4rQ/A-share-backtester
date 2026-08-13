@@ -238,5 +238,11 @@ def equal_weight_universe_benchmark(evaluation: CrossSectionalEvaluation) -> pd.
     daily = evaluation.daily.sort_values("date")
     values = (1 + daily["universe_forward_return"].fillna(0)).cumprod()
     next_dates = daily["date"].shift(-1)
-    benchmark = pd.Series(values.to_numpy(), index=pd.DatetimeIndex(next_dates), name="benchmark")
-    return benchmark[~benchmark.index.isna()]
+    future = pd.Series(values.to_numpy(), index=pd.DatetimeIndex(next_dates), name="benchmark")
+    future = future[~future.index.isna()]
+    initial = pd.Series(
+        [1.0],
+        index=pd.DatetimeIndex([daily["date"].iloc[0]]),
+        name="benchmark",
+    )
+    return pd.concat([initial, future]).sort_index()

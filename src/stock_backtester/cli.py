@@ -33,6 +33,7 @@ from stock_backtester.strategies.alpha101 import (
     equal_weight_universe_benchmark,
     evaluate_alpha001,
 )
+from stock_backtester.strategies.benchmarks import equal_weight_market_benchmark
 from stock_backtester.strategies.moving_average import double_moving_average_target_weights
 
 
@@ -149,9 +150,25 @@ def build_parser() -> argparse.ArgumentParser:
 
     backtest = subparsers.add_parser(
         "backtest-ma",
-        help="对一份已清洗 Parquet 运行双均线回测",
+        help="用前复权信号和不复权成交价运行双均线回测",
     )
-    backtest.add_argument("--data", type=Path, required=True, help="processed Parquet 路径")
+    backtest.add_argument(
+        "--adjusted-data",
+        type=Path,
+        default=Path("data/processed/daily/adjust=qfq"),
+        help="计算均线信号的前复权年度数据目录",
+    )
+    backtest.add_argument(
+        "--unadjusted-data",
+        type=Path,
+        default=Path("data/processed/daily_unadjusted"),
+        help="用于真实撮合的不复权年度数据目录",
+    )
+    backtest.add_argument(
+        "--data",
+        type=Path,
+        help="兼容旧用法的单一 processed Parquet；指定后不使用双数据模式",
+    )
     backtest.add_argument("--short-window", type=int, default=20, help="短期均线（默认 20）")
     backtest.add_argument("--long-window", type=int, default=60, help="长期均线（默认 60）")
     backtest.add_argument(
@@ -179,8 +196,16 @@ def build_parser() -> argparse.ArgumentParser:
         default=5.0,
         help="单边滑点基点（默认 5bp）",
     )
-    backtest.add_argument("--start-date", type=_date_argument, help="可选起始日 YYYY-MM-DD")
-    backtest.add_argument("--end-date", type=_date_argument, help="可选结束日 YYYY-MM-DD")
+    backtest.add_argument(
+        "--start-date",
+        type=_date_argument,
+        help="起始日 YYYY-MM-DD；默认双数据模式必填",
+    )
+    backtest.add_argument(
+        "--end-date",
+        type=_date_argument,
+        help="结束日 YYYY-MM-DD；默认双数据模式必填",
+    )
     backtest.add_argument(
         "--output-root",
         type=Path,
@@ -192,7 +217,11 @@ def build_parser() -> argparse.ArgumentParser:
         type=Path,
         help="可选数据 manifest；默认按 adjusted/unadjusted 价格口径自动选择",
     )
-    backtest.add_argument("--benchmark-data", type=Path, help="可选基准 Parquet 文件")
+    backtest.add_argument(
+        "--benchmark-data",
+        type=Path,
+        help="可选单指数 Parquet；不填则使用可观测A股全市场每日等权基准",
+    )
     backtest.add_argument(
         "--trading-calendar",
         type=Path,
@@ -203,7 +232,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--price-mode",
         choices=("adjusted", "unadjusted"),
         default="adjusted",
-        help="价格口径；只有 unadjusted 会叠加分红送转和退市结算",
+        help="仅用于兼容 --data 模式；不复权时叠加公司行为",
     )
     backtest.add_argument(
         "--research-root",
@@ -439,8 +468,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                 cost_model=cost_model,
                 output_root=args.output_root,
                 data_manifest=args.research_root / "metadata/manifests/daily_adjust=none.json",
+                signal_data_manifest=args.research_root / "metadata/manifest.json",
                 research_manifest=args.research_root / "metadata/research_manifest.json",
                 benchmark=benchmark,
+                benchmark_name="A-share observed-universe equal-weight",
                 factor_daily=evaluation.daily,
                 factor_summary=evaluation.summary,
                 factor_values=selected_values,
@@ -452,17 +483,62 @@ def main(argv: Sequence[str] | None = None) -> int:
                 f"{evaluation.summary['mean_daily_long_short_spread']:.4%}"
             )
         else:
-            data = load_processed_data(args.data)
-            data["date"] = pd.to_datetime(data["date"], errors="coerce")
-            if args.start_date is not None:
-                data = data[data["date"].dt.date >= args.start_date]
-            if args.end_date is not None:
-                data = data[data["date"].dt.date <= args.end_date]
+            hybrid_mode = args.data is None
+            if hybrid_mode and (args.start_date is None or args.end_date is None):
+                raise StockBacktesterError(
+                    "双数据回测必须指定 --start-date 和 --end-date，以便只读取相关年度分区"
+                )
+            if hybrid_mode:
+                signal_data = load_processed_date_range(
+                    args.adjusted_data,
+                    start_date=args.start_date,
+                    end_date=args.end_date,
+                    columns=["date", "symbol", "close"],
+                    warmup_calendar_days=max(args.long_window * 2, 30),
+                )
+                data = load_processed_date_range(
+                    args.unadjusted_data,
+                    start_date=args.start_date,
+                    end_date=args.end_date,
+                    columns=[
+                        "date",
+                        "symbol",
+                        "open",
+                        "high",
+                        "low",
+                        "close",
+                        "volume",
+                        "amount",
+                    ],
+                )
+            else:
+                signal_data = load_processed_data(args.data)
+                signal_data["date"] = pd.to_datetime(signal_data["date"], errors="coerce")
+                if args.start_date is not None:
+                    signal_data = signal_data[signal_data["date"].dt.date >= args.start_date]
+                if args.end_date is not None:
+                    signal_data = signal_data[signal_data["date"].dt.date <= args.end_date]
+                data = signal_data
             targets = double_moving_average_target_weights(
-                data,
+                signal_data,
                 short_window=args.short_window,
                 long_window=args.long_window,
             )
+            if hybrid_mode:
+                target_dates = pd.to_datetime(targets["date"]).dt.normalize()
+                prior = target_dates[target_dates <= pd.Timestamp(args.start_date)]
+                pieces: list[pd.DataFrame] = []
+                if not prior.empty:
+                    anchor = targets[target_dates == prior.max()].copy()
+                    anchor["date"] = pd.Timestamp(args.start_date)
+                    pieces.append(anchor)
+                later = targets[target_dates > pd.Timestamp(args.start_date)]
+                if not later.empty:
+                    pieces.append(later)
+                if pieces:
+                    targets = pd.concat(pieces, ignore_index=True)
+                else:
+                    raise StockBacktesterError("指定区间及其预热期内没有双均线目标仓位")
             cost_model = AShareCostModel(
                 commission_rate=args.commission_rate,
                 minimum_commission=args.minimum_commission,
@@ -481,7 +557,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 status_path = args.research_root / "security_status/history.parquet"
                 if status_path.is_file():
                     security_status = load_security_status(args.research_root)
-                if args.price_mode == "unadjusted":
+                if hybrid_mode or args.price_mode == "unadjusted":
                     corporate_actions = load_corporate_actions(args.research_root)
                     if corporate_actions.empty:
                         raise StockBacktesterError(
@@ -490,7 +566,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 candidate_manifest = args.research_root / "metadata/research_manifest.json"
                 if candidate_manifest.is_file():
                     research_manifest = candidate_manifest
-            elif args.price_mode == "unadjusted":
+            elif hybrid_mode or args.price_mode == "unadjusted":
                 raise StockBacktesterError("不复权回测不能关闭研究事实，否则会漏算公司行为")
             result = run_portfolio_backtest(
                 data,
@@ -505,17 +581,28 @@ def main(argv: Sequence[str] | None = None) -> int:
                 delisting_recovery_rate=args.delisting_recovery_rate,
             )
             benchmark: pd.Series | None = None
+            benchmark_name: str
             if args.benchmark_data is not None:
                 benchmark_data = load_processed_data(args.benchmark_data)
+                required = {"date", "close"}
+                missing = sorted(required - set(benchmark_data.columns))
+                if missing:
+                    raise StockBacktesterError(
+                        f"基准 Parquet 缺少字段：{', '.join(missing)}"
+                    )
+                if "symbol" in benchmark_data and benchmark_data["symbol"].nunique() > 1:
+                    raise StockBacktesterError("--benchmark-data 只能包含一个指数或证券")
                 benchmark_data["date"] = pd.to_datetime(benchmark_data["date"], errors="coerce")
                 benchmark = benchmark_data.sort_values("date").set_index("date")["close"]
-            elif data["symbol"].nunique() == 1:
-                benchmark = data.sort_values("date").set_index("date")["close"]
+                benchmark_name = args.benchmark_data.stem
+            else:
+                benchmark = equal_weight_market_benchmark(signal_data)
+                benchmark_name = "A-share observed-universe equal-weight"
             data_manifest = args.data_manifest
             if data_manifest is None:
                 data_manifest = (
                     args.research_root / "metadata/manifests/daily_adjust=none.json"
-                    if args.price_mode == "unadjusted"
+                    if hybrid_mode or args.price_mode == "unadjusted"
                     else args.research_root / "metadata/manifest.json"
                 )
             run_dir = save_portfolio_backtest(
@@ -531,15 +618,29 @@ def main(argv: Sequence[str] | None = None) -> int:
                         if trading_calendar is not None
                         else None
                     ),
-                    "price_mode": args.price_mode,
+                    "price_mode": (
+                        "qfq signal, unadjusted execution"
+                        if hybrid_mode
+                        else f"legacy single data: {args.price_mode}"
+                    ),
+                    "signal_data": str(
+                        (args.adjusted_data if hybrid_mode else args.data).expanduser().resolve()
+                    ),
+                    "execution_data": str(
+                        (args.unadjusted_data if hybrid_mode else args.data).expanduser().resolve()
+                    ),
                     "delisting_policy": args.delisting_policy,
                     "delisting_recovery_rate": args.delisting_recovery_rate,
                 },
                 cost_model=cost_model,
                 output_root=args.output_root,
                 data_manifest=data_manifest,
+                signal_data_manifest=(
+                    args.research_root / "metadata/manifest.json" if hybrid_mode else None
+                ),
                 research_manifest=research_manifest,
                 benchmark=benchmark,
+                benchmark_name=benchmark_name,
             )
     except StockBacktesterError as exc:
         print(f"错误：{exc}", file=sys.stderr)
