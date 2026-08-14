@@ -15,7 +15,10 @@ from pathlib import Path
 import pandas as pd
 
 from stock_backtester.data.cleaning import clean_daily_data
-from stock_backtester.data.delisting_overrides import DELISTING_SETTLEMENT_OVERRIDES
+from stock_backtester.data.delisting_overrides import (
+    DELISTING_SETTLEMENT_OVERRIDES,
+    FORCED_DELISTING_TRANSFER_SOURCES,
+)
 from stock_backtester.exceptions import DataDownloadError
 
 DIVIDEND_COLUMNS = [
@@ -225,6 +228,12 @@ def audit_research_data(output_dir: str | Path) -> ResearchAuditResult:
             unresolved = settlement_counts.get("unresolved", 0)
             if unresolved:
                 warnings.append(f"仍有 {unresolved} 个退市事件结算方式 unresolved")
+            transferred = settlement_counts.get("transfer_board", 0)
+            if transferred:
+                warnings.append(
+                    f"{transferred} 个强制退市事件已确认转入退市板块，"
+                    "但退市板块逐日行情尚未完整接入"
+                )
             cash = delistings["settlement_type"].isin(
                 ["cash", "cash_acquisition", "privatization"]
             )
@@ -245,6 +254,72 @@ def audit_research_data(output_dir: str | Path) -> ResearchAuditResult:
                 or (exchange_ratios <= 0).any()
             ):
                 blocking.append("换股退市事件缺少有效新代码或换股比例")
+
+    try:
+        warehouse_universe = _load_universe(root)
+    except (DataDownloadError, KeyError, OSError, ValueError) as exc:
+        blocking.append(f"无法核对日线股票覆盖：{exc}")
+    else:
+        universe_symbols = set(warehouse_universe["symbol"].astype(str).str.zfill(6))
+        counts["universe_symbols"] = len(universe_symbols)
+        daily_coverage: dict[str, dict[str, object]] = {}
+        warehouse_specs = {
+            "unadjusted": (
+                root / "raw/daily_unadjusted/provider=akshare",
+                root / "metadata/manifests/daily_adjust=none.json",
+            ),
+            "qfq": (
+                root / "raw/provider=akshare/adjust=qfq",
+                root / "metadata/manifest.json",
+            ),
+        }
+        for label, (raw_root, manifest_path) in warehouse_specs.items():
+            raw_symbols = {
+                path.stem for path in raw_root.glob("*.csv") if path.stat().st_size > 100
+            }
+            missing_symbols = sorted(universe_symbols - raw_symbols)
+            processed_rows = 0
+            if manifest_path.is_file():
+                warehouse_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+                processed_artifacts = warehouse_manifest.get("processed", {})
+                processed_rows = sum(
+                    int(artifact.get("rows", 0))
+                    for artifact in processed_artifacts.values()
+                )
+                mismatched_partitions: list[str] = []
+                for artifact in processed_artifacts.values():
+                    relative_path = str(artifact.get("path", ""))
+                    partition_path = root / relative_path
+                    expected_rows = int(artifact.get("rows", 0))
+                    expected_hash = str(artifact.get("sha256", ""))
+                    if (
+                        not partition_path.is_file()
+                        or _parquet_row_count(partition_path) != expected_rows
+                        or _sha256(partition_path) != expected_hash
+                    ):
+                        mismatched_partitions.append(relative_path or "<missing path>")
+                if mismatched_partitions:
+                    preview = ", ".join(mismatched_partitions[:5])
+                    suffix = "……" if len(mismatched_partitions) > 5 else ""
+                    blocking.append(
+                        f"{label} 年度分区与 manifest 不一致：{preview}{suffix}"
+                    )
+            else:
+                blocking.append(
+                    f"{label} 日线缺少 manifest：{manifest_path.relative_to(root)}"
+                )
+            daily_coverage[label] = {
+                "raw_symbols": len(raw_symbols),
+                "processed_rows": processed_rows,
+                "missing_symbols": missing_symbols,
+            }
+            if missing_symbols:
+                preview = ", ".join(missing_symbols[:10])
+                suffix = "……" if len(missing_symbols) > 10 else ""
+                blocking.append(
+                    f"{label} 日线缺少 {len(missing_symbols)} 只股票：{preview}{suffix}"
+                )
+        counts["daily_coverage"] = daily_coverage
 
     status_path = root / "security_status/history.parquet"
     if not status_path.is_file():
@@ -495,13 +570,23 @@ def build_adjustment_factors(
 
 
 def build_delisting_events(output_dir: str | Path) -> pd.DataFrame:
-    """Create terminal events without guessing a settlement type."""
+    """Classify audited active exits and rule-based forced-delisting transfers."""
 
     root = Path(output_dir).expanduser().resolve()
     universe = _load_universe(root)
     events: list[dict[str, object]] = []
     for row in universe[universe["status"] == "delisted"].itertuples(index=False):
         override = DELISTING_SETTLEMENT_OVERRIDES.get(str(row.symbol), {})
+        transfer_source = FORCED_DELISTING_TRANSFER_SOURCES.get(str(row.exchange))
+        if not override and transfer_source is None:
+            settlement_type = "unresolved"
+            settlement_source = str(row.source)
+        elif not override:
+            settlement_type = "transfer_board"
+            settlement_source = transfer_source
+        else:
+            settlement_type = str(override["settlement_type"])
+            settlement_source = str(override.get("source", row.source))
         raw_path = root / "raw" / "daily_unadjusted" / "provider=akshare" / f"{row.symbol}.csv"
         last_trading_date: date | None = None
         if raw_path.is_file():
@@ -518,12 +603,12 @@ def build_delisting_events(output_dir: str | Path) -> pd.DataFrame:
                 "list_date": row.list_date,
                 "last_trading_date": last_trading_date,
                 "delist_date": row.delist_date,
-                "settlement_type": override.get("settlement_type", "unresolved"),
+                "settlement_type": settlement_type,
                 "cash_per_share": override.get("cash_per_share"),
                 "replacement_symbol": override.get("replacement_symbol"),
                 "replacement_ratio": override.get("replacement_ratio"),
                 "recovery_rate": override.get("recovery_rate"),
-                "source": override.get("source", str(row.source)),
+                "source": settlement_source,
             }
         )
     data = pd.DataFrame(events, columns=DELISTING_COLUMNS)
@@ -1771,7 +1856,7 @@ def sync_research_facts(
         "rule": "inner join on date+symbol; factor must be finite and positive",
     }
     if progress is not None:
-        progress("正在生成退市终止事件（未证实结算方式保持 unresolved）")
+        progress("正在生成退市终止事件（主动退出按公告、强制退市按转板规则）")
     delistings = build_delisting_events(root)
     if progress is not None:
         progress("正在下载深市历史简称并生成 ST/退市整理期状态")
@@ -1844,8 +1929,9 @@ def sync_research_facts(
         "indices": list(index_codes),
         "limitations": {
             "delisting_settlement": (
-                "event-specific audited overrides are applied; all remaining events stay "
-                "unresolved rather than receiving an invented settlement"
+                "audited cash-option/share-exchange overrides are applied; other SSE/SZSE "
+                "forced delistings are classified as transfer_board under exchange rules; "
+                "post-transfer daily quotes and ultimate insolvency recoveries remain separate"
             ),
             "rights": (
                 "Eastmoney bulk history; engine can ignore or subscribe with available cash; "

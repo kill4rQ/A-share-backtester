@@ -70,7 +70,9 @@ def test_research_audit_records_missing_facts_as_blocking_issues(tmp_path: Path)
     assert any("复权因子" in issue for issue in result.blocking_issues)
 
 
-def test_research_builds_adjustment_factor_and_unresolved_delisting(tmp_path: Path) -> None:
+def test_research_builds_adjustment_factor_and_forced_delisting_transfer(
+    tmp_path: Path,
+) -> None:
     root = tmp_path / "data"
     _write_universe(root)
     raw_path = root / "raw/daily_unadjusted/provider=akshare/000038.csv"
@@ -88,7 +90,8 @@ def test_research_builds_adjustment_factor_and_unresolved_delisting(tmp_path: Pa
     assert artifacts["2022"]["rows"] == 1
     assert factors.iloc[0]["qfq_factor"] == pytest.approx(0.5)
     assert delistings.iloc[0]["last_trading_date"] == date(2022, 6, 29)
-    assert delistings.iloc[0]["settlement_type"] == "unresolved"
+    assert delistings.iloc[0]["settlement_type"] == "transfer_board"
+    assert "NEEQ delisting board" in delistings.iloc[0]["source"]
 
 
 def test_research_applies_audited_share_exchange_delisting_override(tmp_path: Path) -> None:
@@ -144,6 +147,33 @@ def test_research_applies_audited_cash_option_delisting_override(tmp_path: Path)
     assert event["settlement_type"] == "cash_acquisition"
     assert event["cash_per_share"] == pytest.approx(3.54)
     assert "exercises all shares" in event["source"]
+
+
+def test_research_applies_newly_audited_jingwei_cash_option(tmp_path: Path) -> None:
+    root = tmp_path / "data"
+    path = root / "metadata/universe/test.csv"
+    path.parent.mkdir(parents=True)
+    pd.DataFrame(
+        {
+            "symbol": ["000666"],
+            "name": ["经纬纺机"],
+            "status": ["delisted"],
+            "source": ["test"],
+            "list_date": ["1996-12-10"],
+            "delist_date": ["2023-10-26"],
+            "exchange": ["SZSE"],
+        }
+    ).to_csv(path, index=False)
+    (root / "metadata/manifest.json").write_text(
+        json.dumps({"universe": {"path": "metadata/universe/test.csv"}}),
+        encoding="utf-8",
+    )
+
+    event = build_delisting_events(root).iloc[0]
+
+    assert event["settlement_type"] == "cash_acquisition"
+    assert event["cash_per_share"] == pytest.approx(9.24)
+    assert "2023 Jingwei Textile" in event["source"]
 
 
 def test_research_builds_dated_szse_st_and_delisting_intervals(tmp_path: Path) -> None:

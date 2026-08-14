@@ -4,11 +4,62 @@ from __future__ import annotations
 
 from typing import Final
 
+FORCED_DELISTING_TRANSFER_SOURCES: Final[dict[str, str]] = {
+    "SSE": (
+        "SSE forced-delisting transfer rule: exchange-delisted shares enter the NEEQ "
+        "delisting board; active cash-option and merger cases in the 2016-2026 sample "
+        "are separately overridden: https://www.sse.com.cn/lawandrules/"
+        "sselawsrules2025/stocks/mainipo/c/c_20250516_10779154.shtml"
+    ),
+    "SZSE": (
+        "SZSE/NEEQ forced-delisting transfer rule: exchange-delisted shares enter the "
+        "NEEQ delisting board; active cash-option and merger cases in the 2016-2026 "
+        "sample are separately overridden: https://www.szse.cn/disclosure/notice/"
+        "t20220429_592690.html"
+    ),
+}
+
 DELISTING_SETTLEMENT_OVERRIDES: Final[dict[str, dict[str, object]]] = {
-    # These four active delistings offered an all-share cash option to ordinary
+    # These active delistings offered an all-share cash option to ordinary
     # unrestricted shareholders.  The engine models the research account as
     # exercising that option, instead of silently carrying the shares into the
     # delisted-share board or writing them to zero.
+    "000627": {
+        "settlement_type": "cash_acquisition",
+        "cash_per_share": 1.60,
+        "source": (
+            "CNInfo 2025 Tianmao active-delisting cash-option implementation notice; "
+            "research assumption: eligible unrestricted account exercises all shares: "
+            "https://static.cninfo.com.cn/finalpage/2025-09-10/1224648264.PDF"
+        ),
+    },
+    "000666": {
+        "settlement_type": "cash_acquisition",
+        "cash_per_share": 9.24,
+        "source": (
+            "CNInfo 2023 Jingwei Textile active-delisting cash-option notice; research "
+            "assumption: eligible unrestricted account exercises all shares: "
+            "https://static.cninfo.com.cn/finalpage/2023-09-15/1217860311.PDF"
+        ),
+    },
+    "600677": {
+        "settlement_type": "cash_acquisition",
+        "cash_per_share": 4.18,
+        "source": (
+            "SSE 2021 Aerospace Communications active-delisting cash option; research "
+            "assumption: eligible unrestricted account exercises all shares: "
+            "https://pdf.dfcfw.com/pdf/H2_AN202102191463460090_1.pdf"
+        ),
+    },
+    "600680": {
+        "settlement_type": "cash_acquisition",
+        "cash_per_share": 6.74,
+        "source": (
+            "SSE 2019 Shanghai Potevio active-delisting cash-option disclosure; research "
+            "assumption: eligible unrestricted A-share account exercises all shares: "
+            "https://static.cninfo.com.cn/finalpage/2019-04-26/1206102678.PDF"
+        ),
+    },
     "600705": {
         "settlement_type": "cash_acquisition",
         "cash_per_share": 3.54,

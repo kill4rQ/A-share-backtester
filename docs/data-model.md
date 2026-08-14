@@ -72,7 +72,11 @@ data/
   `replacement_ratio` 换股；
 - `bankruptcy` / `writeoff` / `zero`：有证据时核销为零；
 - `transfer_board`：停止主板交易，但按有证据的残余价值保留不可交易持仓；
-- `unresolved`：尚无可靠的逐公司结算证据，默认拒绝猜测。
+- `unresolved`：交易所或事件类型本身尚无法归类，默认拒绝猜测；当前仓库已无此类历史事件。
+
+强制退市的 `transfer_board` 只解决“股份去了哪里”，没有假装知道退市板块未来价格。若回测持仓
+一直无法在退市整理期卖出，正式 `strict` 估值仍需要退市板块行情；压力测试才使用 `zero` 或
+研究者指定的 `recovery`。
 
 退市整理期仍属于真实交易期，行情与成交量照常入库。`security_status/history.parquet` 用
 `effective_from`、`effective_to` 表达 ST、退市整理期、是否可交易、是否允许新买，以及
