@@ -564,6 +564,14 @@ def main(argv: Sequence[str] | None = None) -> int:
                 quantile_fraction=args.top_fraction,
             )
             benchmark = equal_weight_universe_benchmark(evaluation)
+            benchmark_start = pd.Timestamp(args.start_date)
+            if benchmark.index.min() > benchmark_start:
+                benchmark = pd.concat(
+                    [
+                        pd.Series([1.0], index=pd.DatetimeIndex([benchmark_start])),
+                        benchmark,
+                    ]
+                ).sort_index()
             selected_values = targets.merge(
                 scores[["date", "symbol", "alpha001_raw", "alpha001"]],
                 on=["date", "symbol"],
@@ -733,6 +741,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                 status_path = args.research_root / "security_status/history.parquet"
                 if status_path.is_file():
                     security_status = load_security_status(args.research_root)
+                elif hybrid_mode:
+                    raise StockBacktesterError(
+                        "双数据回测缺少历史证券状态，请先运行 "
+                        "sync-security-status"
+                    )
                 if hybrid_mode or args.price_mode == "unadjusted":
                     corporate_actions = load_corporate_actions(args.research_root)
                     if corporate_actions.empty:

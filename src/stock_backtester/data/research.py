@@ -710,9 +710,10 @@ def _split_price_limit_exceptions(
         for segment in segments:
             segment_start = segment["effective_from"]
             segment_end = segment["effective_to"]
-            assert isinstance(segment_start, date)
-            if segment_end is not None:
-                assert isinstance(segment_end, date)
+            if not isinstance(segment_start, date) or (
+                segment_end is not None and not isinstance(segment_end, date)
+            ):
+                raise DataDownloadError("证券状态价格限制区间的日期无效")
             overlap_start = max(segment_start, exception_start)
             overlap_end = exception_end if segment_end is None else min(segment_end, exception_end)
             if overlap_start > overlap_end:
@@ -1217,7 +1218,8 @@ def sync_historical_security_flags(
                         relogin = bs.login()
                         if relogin.error_code != "0":
                             break
-            assert last_error is not None
+            if last_error is None:
+                raise DataDownloadError(f"BaoStock {symbol} 未返回可用结果")
             raise last_error
 
         logout = bs.logout

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import math
+
 import pandas as pd
 import pytest
 
@@ -60,6 +62,70 @@ def test_portfolio_executes_complete_weights_on_next_market_day() -> None:
     assert set(result.trades["symbol"]) == {"000001", "600519"}
     assert result.final_equity == 10_000
     assert result.daily["position_count"].tolist() == [0, 2, 2]
+
+
+@pytest.mark.parametrize(
+    ("column", "value", "message"),
+    [
+        ("volume", -1, "成交量和成交额"),
+        ("high", 9.0, "OHLC"),
+    ],
+)
+def test_portfolio_rejects_invalid_market_invariants(
+    column: str, value: float, message: str
+) -> None:
+    market = _market()
+    market.loc[0, column] = value
+
+    with pytest.raises(BacktestError, match=message):
+        run_portfolio_backtest(market, _full_weight(), cost_model=_zero_costs())
+
+
+def test_portfolio_rejects_non_finite_target_weight() -> None:
+    targets = _full_weight()
+    targets.loc[0, "target_weight"] = float("inf")
+
+    with pytest.raises(BacktestError, match="有限数"):
+        run_portfolio_backtest(_market(), targets, cost_model=_zero_costs())
+
+
+@pytest.mark.parametrize("input_name", ["market", "target"])
+def test_portfolio_rejects_non_six_digit_symbol(input_name: str) -> None:
+    market = _market()
+    targets = _full_weight()
+    if input_name == "market":
+        market.loc[0, "symbol"] = "invalid"
+    else:
+        targets.loc[0, "symbol"] = "invalid"
+
+    with pytest.raises(BacktestError, match="六位数字"):
+        run_portfolio_backtest(market, targets, cost_model=_zero_costs())
+
+
+def test_portfolio_rejects_ambiguous_non_trading_day_signals() -> None:
+    market = _single_market([10.0] * 6)
+    targets = pd.DataFrame(
+        {
+            "date": ["2024-01-06", "2024-01-07"],
+            "symbol": ["000001", "000001"],
+            "target_weight": [0.5, 1.0],
+        }
+    )
+
+    with pytest.raises(BacktestError, match="无法确定执行顺序"):
+        run_portfolio_backtest(market, targets, cost_model=_zero_costs())
+
+
+def test_portfolio_one_day_metrics_remain_finite() -> None:
+    market = _single_market([10.0])
+    targets = pd.DataFrame(
+        {"date": ["2024-01-01"], "symbol": ["000001"], "target_weight": [1.0]}
+    )
+
+    result = run_portfolio_backtest(market, targets, cost_model=_zero_costs())
+
+    assert math.isfinite(result.annualized_volatility)
+    assert math.isfinite(result.sharpe_ratio)
 
 
 def test_portfolio_rejects_buy_on_one_price_limit_board() -> None:
@@ -153,6 +219,45 @@ def _single_market(prices: list[float]) -> pd.DataFrame:
 
 def _full_weight() -> pd.DataFrame:
     return pd.DataFrame({"date": ["2024-01-02"], "symbol": ["000001"], "target_weight": [1.0]})
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        ({"symbol": "invalid"}, "无效日期、事件类型或股票代码"),
+        ({"event_type": None}, "无效日期、事件类型或股票代码"),
+        ({"cash_per_share": float("inf")}, "有限数"),
+        ({"cash_per_share": -0.1}, "有限非负数"),
+        ({"event_type": "unknown"}, "不支持的公司行为类型"),
+        (
+            {
+                "event_type": "rights",
+                "rights_per_share": 0.3,
+                "subscription_price": 5.0,
+                "listing_date": "2024-01-02",
+            },
+            "配股事件",
+        ),
+    ],
+)
+def test_portfolio_rejects_invalid_corporate_action(
+    change: dict[str, object], message: str
+) -> None:
+    action: dict[str, object] = {
+        "event_date": "2024-01-03",
+        "symbol": "000001",
+        "event_type": "dividend",
+        "cash_per_share": 0.1,
+    }
+    action.update(change)
+
+    with pytest.raises(BacktestError, match=message):
+        run_portfolio_backtest(
+            _single_market([10.0, 10.0]),
+            _full_weight(),
+            cost_model=_zero_costs(),
+            corporate_actions=pd.DataFrame([action]),
+        )
 
 
 def test_portfolio_applies_cash_dividend_and_split_to_unadjusted_prices() -> None:
@@ -441,6 +546,61 @@ def test_portfolio_uses_point_in_time_st_limit_and_delisting_buy_eligibility() -
     )
     assert result.orders.iloc[0]["reason"] == "security_not_eligible_for_buy"
     assert len(result.orders) == 1
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        ({"is_tradable": "false"}, "布尔值"),
+        ({"effective_to": "2023-12-31"}, "倒置"),
+    ],
+)
+def test_portfolio_rejects_malformed_security_status(
+    change: dict[str, object], message: str
+) -> None:
+    status = pd.DataFrame(
+        {
+            "symbol": ["000001"],
+            "effective_from": ["2024-01-01"],
+            "effective_to": [None],
+            "is_tradable": [True],
+            "eligible_for_buy": [True],
+            "price_limit_ratio": [0.10],
+        }
+    )
+    for column, value in change.items():
+        if isinstance(value, str) and column in {"is_tradable", "eligible_for_buy"}:
+            status[column] = status[column].astype("object")
+        status.loc[0, column] = value
+
+    with pytest.raises(BacktestError, match=message):
+        run_portfolio_backtest(
+            _single_market([10.0, 10.0]),
+            _full_weight(),
+            cost_model=_zero_costs(),
+            security_status=status,
+        )
+
+
+def test_portfolio_rejects_overlapping_security_status_intervals() -> None:
+    status = pd.DataFrame(
+        {
+            "symbol": ["000001", "000001"],
+            "effective_from": ["2024-01-01", "2024-01-05"],
+            "effective_to": ["2024-01-10", None],
+            "is_tradable": [True, True],
+            "eligible_for_buy": [True, True],
+            "price_limit_ratio": [0.10, 0.10],
+        }
+    )
+
+    with pytest.raises(BacktestError, match="不能重叠"):
+        run_portfolio_backtest(
+            _single_market([10.0, 10.0]),
+            _full_weight(),
+            cost_model=_zero_costs(),
+            security_status=status,
+        )
 
 
 def test_portfolio_caps_volume_share_fill_using_only_prior_volume() -> None:

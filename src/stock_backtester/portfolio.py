@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from datetime import date
 from typing import Literal
 
+import numpy as np
 import pandas as pd
 
 from stock_backtester.exceptions import BacktestError
@@ -63,12 +64,23 @@ def _prepare_market(data: pd.DataFrame) -> pd.DataFrame:
         market[column] = pd.to_numeric(market[column], errors="coerce")
     if market.empty or market.isna().any().any():
         raise BacktestError("多股回测数据为空或存在缺失值")
+    if not market["symbol"].str.fullmatch(r"\d{6}").all():
+        raise BacktestError("多股回测股票代码必须是六位数字")
     if market.duplicated(["date", "symbol"]).any():
         raise BacktestError("多股回测数据存在重复的日期和股票组合")
     prices = market[["open", "high", "low", "close"]]
     finite = prices.map(lambda value: math.isfinite(float(value))).all().all()
     if not finite or (prices <= 0).any().any():
         raise BacktestError("多股回测价格必须是有限正数")
+    activity = market[["volume", "amount"]]
+    activity_finite = activity.map(lambda value: math.isfinite(float(value))).all().all()
+    if not activity_finite or (activity < 0).any().any():
+        raise BacktestError("多股回测成交量和成交额必须是有限非负数")
+    if (
+        (market["high"] < market[["open", "close", "low"]].max(axis=1)).any()
+        or (market["low"] > market[["open", "close", "high"]].min(axis=1)).any()
+    ):
+        raise BacktestError("多股回测 OHLC 价格关系无效")
     return market.sort_values(["date", "symbol"]).reset_index(drop=True)
 
 
@@ -82,8 +94,12 @@ def _prepare_targets(targets: pd.DataFrame) -> pd.DataFrame:
     prepared["target_weight"] = pd.to_numeric(prepared["target_weight"], errors="coerce")
     if prepared.empty or prepared.isna().any().any():
         raise BacktestError("目标权重为空或存在缺失值")
+    if not prepared["symbol"].str.fullmatch(r"\d{6}").all():
+        raise BacktestError("目标权重股票代码必须是六位数字")
     if prepared.duplicated(["date", "symbol"]).any():
         raise BacktestError("同一信号日的同一股票存在重复权重")
+    if not np.isfinite(prepared["target_weight"].to_numpy(dtype=float)).all():
+        raise BacktestError("目标权重必须是有限数")
     if (prepared["target_weight"] < 0).any():
         raise BacktestError("只做多引擎不接受负权重")
     totals = prepared.groupby("date")["target_weight"].sum()
@@ -124,6 +140,10 @@ def _prepare_corporate_actions(data: pd.DataFrame | None) -> pd.DataFrame:
     ).dt.normalize()
     prepared["symbol"] = prepared["symbol"].astype("string").str.zfill(6)
     prepared["event_type"] = prepared["event_type"].astype("string").str.lower()
+    prepared["settlement_type"] = prepared["settlement_type"].astype("string").str.lower()
+    prepared["replacement_symbol"] = (
+        prepared["replacement_symbol"].astype("string").str.zfill(6)
+    )
     for column in (
         "cash_per_share",
         "share_multiplier",
@@ -133,13 +153,96 @@ def _prepare_corporate_actions(data: pd.DataFrame | None) -> pd.DataFrame:
         "subscription_price",
     ):
         prepared[column] = pd.to_numeric(prepared[column], errors="coerce")
-    invalid = prepared["event_date"].isna() | prepared["symbol"].isna()
+    invalid = (
+        prepared["event_date"].isna()
+        | prepared["symbol"].isna()
+        | prepared["event_type"].isna()
+        | prepared["symbol"].str.fullmatch(r"\d{6}").ne(True)
+        | (
+            prepared["replacement_symbol"].notna()
+            & prepared["replacement_symbol"].str.fullmatch(r"\d{6}").ne(True)
+        )
+    )
     if invalid.any():
-        raise BacktestError("公司行为存在无效日期或股票代码")
+        raise BacktestError("公司行为存在无效日期、事件类型或股票代码")
+    numeric_values = prepared[
+        [
+            "cash_per_share",
+            "share_multiplier",
+            "replacement_ratio",
+            "recovery_rate",
+            "rights_per_share",
+            "subscription_price",
+        ]
+    ].to_numpy(dtype=float, na_value=np.nan)
+    if np.isinf(numeric_values).any():
+        raise BacktestError("公司行为数值必须是有限数")
     supported = {"dividend", "split", "rights", "merger", "delisting"}
     unknown = sorted(set(prepared["event_type"].dropna().astype(str)) - supported)
     if unknown:
         raise BacktestError(f"不支持的公司行为类型：{', '.join(unknown)}")
+    if prepared.duplicated(["event_date", "symbol", "event_type"]).any():
+        raise BacktestError("同一证券、日期和类型存在重复公司行为")
+    dividend = prepared["event_type"].eq("dividend")
+    split = prepared["event_type"].eq("split")
+    rights = prepared["event_type"].eq("rights")
+    if (dividend & (prepared["cash_per_share"].isna() | (prepared["cash_per_share"] < 0))).any():
+        raise BacktestError("现金分红金额必须是有限非负数")
+    if (split & (prepared["share_multiplier"].isna() | (prepared["share_multiplier"] <= 0))).any():
+        raise BacktestError("送转比例必须是有限正数")
+    if (
+        rights
+        & (
+            prepared["rights_per_share"].isna()
+            | (prepared["rights_per_share"] <= 0)
+            | prepared["subscription_price"].isna()
+            | (prepared["subscription_price"] < 0)
+            | prepared["listing_date"].isna()
+            | (prepared["listing_date"] < prepared["event_date"])
+        )
+    ).any():
+        raise BacktestError("配股事件缺少有效比例、价格或上市日期")
+    terminal = prepared["event_type"].isin({"merger", "delisting"})
+    settlements = prepared["settlement_type"].fillna("unresolved")
+    supported_settlements = {
+        "cash",
+        "cash_acquisition",
+        "privatization",
+        "stock",
+        "share_exchange",
+        "absorption_merger",
+        "zero",
+        "writeoff",
+        "bankruptcy",
+        "transfer_board",
+        "unresolved",
+    }
+    invalid_settlements = sorted(set(settlements[terminal].astype(str)) - supported_settlements)
+    if invalid_settlements:
+        raise BacktestError(f"不支持的终止结算方式：{', '.join(invalid_settlements)}")
+    cash_terminal = terminal & settlements.isin({"cash", "cash_acquisition", "privatization"})
+    if (
+        cash_terminal
+        & (prepared["cash_per_share"].isna() | (prepared["cash_per_share"] < 0))
+    ).any():
+        raise BacktestError("现金终止结算缺少有效每股价格")
+    stock_terminal = terminal & settlements.isin(
+        {"stock", "share_exchange", "absorption_merger"}
+    )
+    if (
+        stock_terminal
+        & (
+            prepared["replacement_symbol"].isna()
+            | prepared["replacement_ratio"].isna()
+            | (prepared["replacement_ratio"] <= 0)
+        )
+    ).any():
+        raise BacktestError("换股结算缺少有效新代码或换股比例")
+    if (
+        prepared["recovery_rate"].notna()
+        & ~prepared["recovery_rate"].between(0, 1)
+    ).any():
+        raise BacktestError("退市回收率必须在 0 到 1 之间")
     return prepared.sort_values(["event_date", "symbol", "event_type"]).reset_index(drop=True)
 
 
@@ -158,12 +261,22 @@ def _prepare_security_status(data: pd.DataFrame | None) -> dict[str, list[dict[s
         prepared["effective_to"], errors="coerce"
     ).dt.normalize()
     prepared["price_limit_ratio"] = pd.to_numeric(prepared["price_limit_ratio"], errors="coerce")
+    for column in ("is_tradable", "eligible_for_buy"):
+        if not prepared[column].map(lambda value: isinstance(value, (bool, np.bool_))).all():
+            raise BacktestError(f"证券状态 {column} 必须是布尔值")
     for column in ("price_limit_up_ratio", "price_limit_down_ratio"):
         if column not in prepared.columns:
             prepared[column] = prepared["price_limit_ratio"]
         prepared[column] = pd.to_numeric(prepared[column], errors="coerce")
-    if prepared[["symbol", "effective_from"]].isna().any().any():
+    if prepared[["symbol", "effective_from"]].isna().any().any() or not prepared[
+        "symbol"
+    ].str.fullmatch(r"\d{6}").all():
         raise BacktestError("证券状态存在无效股票代码或生效日期")
+    if (
+        prepared["effective_to"].notna()
+        & (prepared["effective_to"] < prepared["effective_from"])
+    ).any():
+        raise BacktestError("证券状态存在倒置的有效期")
     if (
         prepared[["price_limit_ratio", "price_limit_up_ratio", "price_limit_down_ratio"]]
         .isna()
@@ -174,6 +287,14 @@ def _prepare_security_status(data: pd.DataFrame | None) -> dict[str, list[dict[s
         or not prepared["price_limit_down_ratio"].between(0, 1).all()
     ):
         raise BacktestError("证券状态的涨跌停比例必须在 0 到 1 之间")
+    ordered = prepared.sort_values(["symbol", "effective_from", "effective_to"])
+    previous_end = ordered.groupby("symbol", sort=False)["effective_to"].shift()
+    next_start = ordered.groupby("symbol", sort=False)["effective_from"].shift(-1)
+    if (
+        (previous_end.notna() & (ordered["effective_from"] <= previous_end)).any()
+        or (ordered["effective_to"].isna() & next_start.notna()).any()
+    ):
+        raise BacktestError("同一证券的状态有效期不能重叠")
     return {
         str(symbol): group.sort_values("effective_from").to_dict("records")
         for symbol, group in prepared.groupby("symbol", sort=False)
@@ -228,12 +349,15 @@ def _consume_tax_lots(
         taken = min(remaining, lot_shares)
         fraction = taken / lot_shares
         acquired_on = lot["acquired_on"]
-        assert isinstance(acquired_on, date)
+        if not isinstance(acquired_on, date):
+            raise BacktestError(f"{symbol} 红利税持仓批次的买入日期无效")
         distributions = lot["distributions"]
-        assert isinstance(distributions, list)
+        if not isinstance(distributions, list):
+            raise BacktestError(f"{symbol} 红利税持仓批次的分红记录无效")
         for distribution in distributions:
             dividend_date = distribution["date"]
-            assert isinstance(dividend_date, date)
+            if not isinstance(dividend_date, date):
+                raise BacktestError(f"{symbol} 红利税分红日期无效")
             gross_cash = float(distribution["gross_cash"])
             sold_cash = gross_cash * fraction
             tax += sold_cash * _dividend_tax_rate(acquired_on, sold_on, dividend_date)
@@ -439,7 +563,14 @@ def run_portfolio_backtest(
     for signal_date, group in targets.groupby("date", sort=True):
         index = bisect.bisect_right(calendar, signal_date)
         if index < len(calendar):
-            execution_targets[calendar[index]] = (
+            execution_date = calendar[index]
+            if execution_date in execution_targets:
+                previous_signal = execution_targets[execution_date][0]
+                raise BacktestError(
+                    f"信号日 {previous_signal.date()} 和 {signal_date.date()} "
+                    f"同时映射到 {execution_date.date()}，无法确定执行顺序"
+                )
+            execution_targets[execution_date] = (
                 signal_date,
                 dict(zip(group["symbol"].astype(str), group["target_weight"], strict=True)),
             )
@@ -543,7 +674,8 @@ def run_portfolio_backtest(
                 if dividend_tax_policy == "deferred_individual":
                     for lot in tax_lots.get(symbol, deque()):
                         distributions = lot["distributions"]
-                        assert isinstance(distributions, list)
+                        if not isinstance(distributions, list):
+                            raise BacktestError(f"{symbol} 红利税持仓批次的分红记录无效")
                         distributions.append(
                             {
                                 "date": timestamp.date(),
@@ -1087,6 +1219,8 @@ def run_portfolio_backtest(
         (final_equity / initial_cash) ** (1 / years) - 1 if years > 0 else total_return
     )
     daily_return_std = float(daily_frame["daily_return"].std(ddof=1))
+    if not math.isfinite(daily_return_std):
+        daily_return_std = 0.0
     volatility = daily_return_std * math.sqrt(252)
     sharpe = (
         float(daily_frame["daily_return"].mean()) / daily_return_std * math.sqrt(252)

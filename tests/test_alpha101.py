@@ -4,6 +4,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
+from stock_backtester.exceptions import BacktestError
 from stock_backtester.strategies.alpha101 import (
     alpha001_scores,
     alpha001_target_weights,
@@ -60,6 +61,73 @@ def test_point_in_time_eligibility_respects_status_intervals() -> None:
     result = apply_point_in_time_eligibility(scores, status)
 
     assert result["eligible"].tolist() == [True, False]
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "message"),
+    [
+        ("is_tradable", "false", "必须是布尔值"),
+        ("effective_from", "not-a-date", "无效代码或生效日期"),
+        ("effective_to", "2023-12-31", "倒置的有效期"),
+    ],
+)
+def test_point_in_time_eligibility_rejects_malformed_status(
+    field: str,
+    value: object,
+    message: str,
+) -> None:
+    scores = pd.DataFrame(
+        {"date": ["2024-01-02"], "symbol": ["000001"], "alpha001": [0.1]}
+    )
+    status = pd.DataFrame(
+        {
+            "symbol": ["000001"],
+            "effective_from": ["2024-01-01"],
+            "effective_to": [None],
+            "is_tradable": [True],
+            "eligible_for_buy": [True],
+        }
+    )
+    status[field] = value
+
+    with pytest.raises(BacktestError, match=message):
+        apply_point_in_time_eligibility(scores, status)
+
+
+def test_point_in_time_eligibility_rejects_overlapping_intervals() -> None:
+    scores = pd.DataFrame(
+        {"date": ["2024-01-02"], "symbol": ["000001"], "alpha001": [0.1]}
+    )
+    status = pd.DataFrame(
+        {
+            "symbol": ["000001", "000001"],
+            "effective_from": ["2024-01-01", "2024-01-03"],
+            "effective_to": ["2024-01-04", None],
+            "is_tradable": [True, True],
+            "eligible_for_buy": [True, False],
+        }
+    )
+
+    with pytest.raises(BacktestError, match="不能重叠"):
+        apply_point_in_time_eligibility(scores, status)
+
+
+def test_point_in_time_eligibility_rejects_invalid_score_identity() -> None:
+    scores = pd.DataFrame(
+        {"date": ["not-a-date"], "symbol": ["invalid"], "alpha001": [0.1]}
+    )
+    status = pd.DataFrame(
+        {
+            "symbol": ["000001"],
+            "effective_from": ["2024-01-01"],
+            "effective_to": [None],
+            "is_tradable": [True],
+            "eligible_for_buy": [True],
+        }
+    )
+
+    with pytest.raises(BacktestError, match="Alpha 分数存在无效"):
+        apply_point_in_time_eligibility(scores, status)
 
 
 def test_target_weights_include_all_ties_at_the_quantile_boundary() -> None:

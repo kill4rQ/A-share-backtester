@@ -86,6 +86,10 @@ def apply_point_in_time_eligibility(
 ) -> pd.DataFrame:
     """Attach tradable/buy eligibility using effective-date status intervals."""
 
+    score_required = {"date", "symbol"}
+    missing_scores = sorted(score_required - set(scores.columns))
+    if missing_scores:
+        raise BacktestError(f"Alpha 分数缺少字段：{', '.join(missing_scores)}")
     required = {
         "symbol",
         "effective_from",
@@ -99,10 +103,34 @@ def apply_point_in_time_eligibility(
     result = scores.copy().reset_index(drop=True)
     result["date"] = pd.to_datetime(result["date"], errors="coerce").dt.normalize()
     result["symbol"] = result["symbol"].astype("string").str.zfill(6)
+    if result[["date", "symbol"]].isna().any().any() or not result[
+        "symbol"
+    ].str.fullmatch(r"\d{6}").all():
+        raise BacktestError("Alpha 分数存在无效日期或股票代码")
     status = security_status.copy()
     status["symbol"] = status["symbol"].astype("string").str.zfill(6)
     status["effective_from"] = pd.to_datetime(status["effective_from"], errors="coerce")
     status["effective_to"] = pd.to_datetime(status["effective_to"], errors="coerce")
+    if status["symbol"].str.fullmatch(r"\d{6}").ne(True).any() or status[
+        "effective_from"
+    ].isna().any():
+        raise BacktestError("证券状态存在无效代码或生效日期")
+    if (
+        status["effective_to"].notna()
+        & (status["effective_to"] < status["effective_from"])
+    ).any():
+        raise BacktestError("证券状态存在倒置的有效期")
+    for column in ("is_tradable", "eligible_for_buy"):
+        if not status[column].map(lambda value: isinstance(value, (bool, np.bool_))).all():
+            raise BacktestError(f"证券状态 {column} 必须是布尔值")
+    ordered = status.sort_values(["symbol", "effective_from", "effective_to"])
+    previous_end = ordered.groupby("symbol", sort=False)["effective_to"].shift()
+    next_start = ordered.groupby("symbol", sort=False)["effective_from"].shift(-1)
+    if (
+        (previous_end.notna() & (ordered["effective_from"] <= previous_end)).any()
+        or (ordered["effective_to"].isna() & next_start.notna()).any()
+    ):
+        raise BacktestError("同一证券的状态有效期不能重叠")
     eligible = np.zeros(len(result), dtype=bool)
     result_groups = result.groupby("symbol", sort=False).indices
     for symbol, intervals in status.groupby("symbol", sort=False):

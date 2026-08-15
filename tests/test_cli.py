@@ -53,6 +53,18 @@ def test_moving_average_cli_separates_adjusted_signal_and_unadjusted_execution(
             "source": ["test"],
         }
     ).to_parquet(actions_root / "dividends.parquet", index=False)
+    status_root = root / "security_status"
+    status_root.mkdir()
+    pd.DataFrame(
+        {
+            "symbol": ["000001"],
+            "effective_from": [dates[0]],
+            "effective_to": [dates[-1]],
+            "is_tradable": [True],
+            "eligible_for_buy": [True],
+            "price_limit_ratio": [0.10],
+        }
+    ).to_parquet(status_root / "history.parquet", index=False)
 
     output_root = tmp_path / "backtests"
     exit_code = main(

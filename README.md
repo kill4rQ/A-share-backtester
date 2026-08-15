@@ -1,5 +1,9 @@
 # A股量化回测平台
 
+[![CI](https://github.com/kill4rQ/A-share-backtester/actions/workflows/ci.yml/badge.svg)](https://github.com/kill4rQ/A-share-backtester/actions/workflows/ci.yml)
+[![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-3776AB.svg)](https://www.python.org/)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
+
 一个基于 Python、AKShare、pandas 和 PyArrow 构建的 A 股日频量化研究项目。项目把行情采集、
 数据清洗、版本管理、策略信号、账户撮合和结果报告拆成独立模块，目标是让一次回测能够回答三个
 问题：使用了哪一版数据、按照什么交易规则执行、结果能否被复查。
@@ -9,6 +13,50 @@
 > 本项目仅用于学习和研究，不构成投资建议。AKShare 聚合公开数据源，上游接口和数据口径可能
 > 变化；正式研究前应抽样核对，并使用另一独立数据源交叉验证。
 
+## 版本记录
+
+本节采用 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 的写法，并按语义化版本整理
+重要变化。尚未形成新版本的日常修复统一记录在“未发布”，因此不需要每改一个文件就修改版本号。
+
+### 未发布
+
+#### 新增
+
+- GitHub Actions：在 Python 3.10、3.12、3.13 上运行 Ruff、105 项测试、分支覆盖率、安全扫描、
+  依赖漏洞审计和源码/轮子构建。
+- Dependabot、[`SECURITY.md`](SECURITY.md) 和 [`CONTRIBUTING.md`](CONTRIBUTING.md)，补齐依赖更新、
+  私密漏洞报告和贡献检查入口。
+- 可重复的 Backtrader 双均线交叉验证脚本，以及
+  [`跨引擎验证报告`](docs/engine-comparison.md) 和 [`质量与安全审核`](docs/quality-audit.md)。
+- 每份回测 `config.json` 记录 Python、操作系统类型和核心依赖版本，便于复现实验环境。
+
+#### 修复
+
+- 拒绝无穷目标权重、负数或无穷成交量/成交额、错误 OHLC 关系、倒置或重叠状态区间，以及字符串
+  伪装的布尔状态。
+- 公司行为在入账前校验六位代码、重复事件、有限数值和分红/送转/配股/终止结算必填字段，避免
+  无持仓时把损坏事件静默放过。
+- 拒绝多个非交易日信号映射到同一成交日后发生静默覆盖；单日回测波动率改为有限值 0。
+- 混合价格回测缺少点时证券状态时改为失败关闭；基准必须完整覆盖回测首尾，避免把过期净值静默
+  向后填充。
+- 报告会遮盖 token、密码等敏感参数，并把本地绝对路径改成项目相对路径或 `~/` 路径。
+
+### 0.3.0 — 2026-08-13
+
+- 建立“前复权信号＋不复权成交＋公司行为”的混合价格回测路径。
+- 加入历史印花税/过户费、红利税、涨跌停、停牌、成交量参与率、市场冲击和延期成交。
+- 加入 ST/可交易状态、点时指数成分、配股、分红送转、现金收购、换股及退市分类审计。
+- 每次回测生成独立目录、三线收益图、可读日报、参数/代码/数据版本和文件 SHA-256。
+
+### 0.2.0 — 2026-08-10
+
+- 建立首次全量、每日增量、失败继续、按年 Parquet 分区的全市场日线仓库。
+- 实现多股票只做多账户、目标权重撮合、双均线示例和 Alpha101 Alpha#1 横截面研究示例。
+
+### 0.1.0 — 2026-08-09
+
+- 完成 YAML 配置、AKShare 下载、字段清洗、质量校验，以及 raw/processed/metadata 最小数据链路。
+
 ## 项目基于什么
 
 - **Python 3.10+**：项目语言和命令行入口。
@@ -16,7 +64,7 @@
 - **BaoStock**：沪深股票的历史 ST/停牌标记，以及沪深300/中证500历史成分查询。
 - **pandas / NumPy**：表格清洗、时间序列和横截面计算。
 - **PyArrow / Parquet**：按年度保存全市场行情，减少反复读取几千个小文件的开销。
-- **matplotlib**：生成策略、大盘、超额收益和回撤图。
+- **matplotlib**：生成策略、基准、超额收益和回撤图。
 - **pytest / Ruff**：自动测试与静态代码检查。
 
 核心设计不是把某个策略写死在引擎中，而是让策略只负责产生目标权重：
@@ -314,6 +362,9 @@ data/
 
 ```text
 A-share-backtester/
+├── .github/
+│   ├── workflows/ci.yml            # 多版本测试、安全审计和构建
+│   └── dependabot.yml              # Python依赖与Actions每周更新
 ├── src/stock_backtester/
 │   ├── __init__.py                 # Python 包信息和版本
 │   ├── __main__.py                 # python -m stock_backtester 入口
@@ -343,10 +394,16 @@ A-share-backtester/
 ├── docs/
 │   ├── data-model.md               # 数据事实、版本和点时约束
 │   ├── backtest-assumptions.md     # 成交规则、依据和已知限制
-│   └── model-evolution.md          # 模型升级、证据和剩余风险日志
+│   ├── model-evolution.md          # 模型升级、证据和剩余风险日志
+│   ├── engine-comparison.md        # 与Backtrader的受控交叉验证
+│   └── quality-audit.md            # 工程、安全与模型审核结论
+├── scripts/
+│   └── compare_backtrader_ma.py    # 可重复运行的独立引擎对照脚本
 ├── config.example.yaml             # 小批量下载示例配置
 ├── pyproject.toml                  # 依赖、命令入口、pytest和Ruff配置
 ├── .gitignore                      # 本地数据、环境、缓存和结果忽略规则
+├── CONTRIBUTING.md                 # 开发、测试和PR规范
+├── SECURITY.md                     # 私密漏洞报告与支持边界
 ├── LICENSE                         # MIT许可证
 └── README.md
 ```
@@ -417,13 +474,14 @@ A-share-backtester/
 ### 6. 每日估值与基准
 
 每日收盘后计算现金、持仓市值、账户权益、当日收益、累计收益、换手率和回撤。未传入独立指数行情
-时，默认大盘基准是“当时可观测A股的每日等权组合”，不是沪深300；可以通过
-`--benchmark-data` 指定单一指数 Parquet。
+时，默认基准是“当时行情仓库中可观测 A 股的每日等权组合”，不是沪深300，也不是一只可直接交易
+且计入交易成本的指数产品。它适合做研究参照，但会受股票覆盖和退市样本消失影响；正式归因建议通过
+`--benchmark-data` 指定经点时校验的指数净值 Parquet。
 
 超额累计收益采用相对财富口径：
 
 ```text
-超额累计收益 = 策略归一化净值 ÷ 大盘归一化净值 - 1
+超额累计收益 = 策略归一化净值 ÷ 基准归一化净值 - 1
 ```
 
 ## 回测结果与解读
@@ -447,10 +505,10 @@ backtests/<strategy>/<UTC时间>_<参数哈希>/
 
 ### 先看哪几个文件
 
-1. **`config.json`**：策略参数、费用模型、信号/成交数据版本、研究事实版本、Git commit 和工作区
-   是否干净。它回答“这次实验究竟用了什么”。
-2. **`summary.json`**：总收益、年化收益、波动率、夏普、最大回撤、费用、大盘与超额收益。
-3. **`equity_curve.png`**：上图显示策略累计收益、大盘累计收益和超额累计收益，下图显示策略回撤。
+1. **`config.json`**：策略参数、费用模型、信号/成交数据版本、研究事实版本、Git commit、工作区
+   是否干净，以及 Python/核心依赖版本。它回答“这次实验究竟用了什么”。敏感参数会自动遮盖。
+2. **`summary.json`**：总收益、年化收益、波动率、夏普、最大回撤、费用、基准与超额收益。
+3. **`equity_curve.png`**：上图显示策略累计收益、基准累计收益和超额累计收益，下图显示策略回撤。
 4. **`daily_readable.txt`**：金额与百分比已经格式化并按列对齐，适合直接阅读。
 5. **`orders.csv` / `trades.csv`**：分别回答“想交易什么”和“最终成交了什么”。
 
@@ -472,7 +530,7 @@ backtests/<strategy>/<UTC时间>_<参数哈希>/
 | `trade_count` | 实际成交笔数 |
 | `rejected_order_count` | 因停牌、一字板、缺行情等未成交的订单次数 |
 
-不能只看总收益。至少同时检查最大回撤、换手率、费用、被拒订单、大盘收益和超额收益。高收益如果
+不能只看总收益。至少同时检查最大回撤、换手率、费用、被拒订单、基准收益和超额收益。高收益如果
 伴随极高换手和费用，可能只是不可执行的信号映射；大量 `missing_bar` 或退市假设也可能改变结论。
 
 ### 逐日账户字段
@@ -491,7 +549,7 @@ backtests/<strategy>/<UTC时间>_<参数哈希>/
 | `dividend_tax` | 当日递延扣缴的个人红利税 |
 | `slippage_cost` | 当日滑点成本 |
 | `drawdown` | 相对历史最高权益的回撤 |
-| `benchmark_cumulative_return` | 大盘累计收益 |
+| `benchmark_cumulative_return` | 基准累计收益 |
 | `excess_cumulative_return` | 相对财富口径的累计超额收益 |
 
 ### 订单拒绝原因
@@ -517,17 +575,38 @@ backtests/<strategy>/<UTC时间>_<参数哈希>/
 ## 测试
 
 ```bash
-python -m pytest
 python -m ruff check .
+python -m pytest --cov=stock_backtester --cov-branch
+python -m bandit -q -ll -r src
+python -m pip_audit
+python -m build
 ```
 
-测试覆盖数据清洗、校验、供应商回退、年度仓库、历史费用、涨跌停、公司行为、多股票账户、基准和
-报告输出。单元测试使用内存数据和 fake provider，不依赖外部行情网络。
+当前审核基线为 105 项测试、72.33% 分支覆盖率；CI 门槛为 70%。测试覆盖数据清洗、校验、供应商
+回退、年度仓库、历史费用、涨跌停、公司行为、多股票账户、基准和报告输出。单元测试使用内存数据
+和 fake provider，不依赖外部行情网络。完整结论和未解决风险见
+[`docs/quality-audit.md`](docs/quality-audit.md)。
 
 测试通过表示代码符合已经写下来的规则，不代表数据事实完整，也不代表策略具有未来收益。
 
 `stock-backtester audit-research` 会把当前数据事实的阻断问题、警告和覆盖计数写到
 `data/metadata/research_audit.json`；同步后或正式回测前应运行一次。
+
+## 与 Backtrader 的交叉验证
+
+仓库提供 [`scripts/compare_backtrader_ma.py`](scripts/compare_backtrader_ma.py)，用平安银行
+（`000001`）、2020—2025 年、20/60 日双均线验证信号时间和账户记账。单股票仅用于隔离撮合逻辑，
+不是为了证明该策略适合全市场选股。
+
+| 场景 | 本项目期末权益 | Backtrader 期末权益 | 差额 |
+|---|---:|---:|---:|
+| 相同前复权行情、次日开盘、100股整手、零费用 | 948,821.00 | 948,821.00 | < 0.000001 |
+| 本项目完整 A 股模型 vs 通用佣金/5bp 基线 | 898,063.17 | 926,167.98 | -28,104.81 |
+
+第一组 30 笔成交完全一致，说明受控假设下的信号时序、整手数量和现金记账没有发现引擎级偏差。
+第二组差异不是“哪个引擎算错了”：本项目额外计入历史印花税/过户费、15,411.73 元递延红利税，
+并使用不复权成交和显式公司行为；通用 Backtrader 基线只计佣金与固定滑点。详细参数、限制和复现
+命令见 [`跨引擎验证报告`](docs/engine-comparison.md)。
 
 ## 已知限制
 
@@ -541,10 +620,23 @@ python -m ruff check .
 - 配股现金认购、个人红利税和小数股保守处理已经实现；配股选择权价值、机构税制及公告修订版本
   仍未建模。
 - 沪深300/中证500提供月度点时历史快照，但月内临时调整可能滞后；中证1000仍只有当前快照。
+- 默认等权基准不是官方指数，也未模拟基准自身交易成本；用于正式业绩归因时必须传入独立、完整且
+  点时正确的指数序列。
+- 单股票 Backtrader 对照验证了基础时序和记账，尚不能替代多资产、公司行为、退市及容量约束的
+  第二实现交叉验证。
+- `research.py`、`portfolio.py` 和 `cli.py` 仍偏大；后续应按数据域和事件处理器拆分，并优先提高
+  `calendar.py`、`universe.py`、`research.py` 与 CLI 网络失败路径的测试覆盖。
 
 这些限制会直接影响可交易性和收益，不应只作为文档备注。正式研究前请阅读
 [`docs/backtest-assumptions.md`](docs/backtest-assumptions.md) 和
 [`docs/data-model.md`](docs/data-model.md)。
+
+## 安全与贡献
+
+发现可利用漏洞时请按 [`SECURITY.md`](SECURITY.md) 私密报告，不要把凭据或未公开数据贴入公开
+Issue。准备提交改动前请阅读 [`CONTRIBUTING.md`](CONTRIBUTING.md)。GitHub 仓库还应在 Settings 中
+开启 secret scanning、push protection、私密漏洞报告和分支保护；这些服务端设置不能仅靠代码文件
+替代。
 
 ## 许可证
 

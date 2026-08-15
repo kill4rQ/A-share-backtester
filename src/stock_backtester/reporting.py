@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import hashlib
+import importlib.metadata
 import json
 import os
+import platform
 import re
+import shutil
 import subprocess
 import tempfile
 from dataclasses import asdict
@@ -28,26 +31,94 @@ def _safe_strategy_name(name: str) -> str:
 
 
 def _git_state(workdir: Path) -> dict[str, object]:
+    git_executable = shutil.which("git")
+    if git_executable is None:
+        return {"commit": None, "dirty": None}
     try:
         commit = subprocess.run(
-            ["git", "rev-parse", "HEAD"],
+            [git_executable, "rev-parse", "HEAD"],
             cwd=workdir,
             check=True,
             capture_output=True,
             text=True,
+            timeout=5,
         ).stdout.strip()
         dirty = bool(
             subprocess.run(
-                ["git", "status", "--porcelain"],
+                [git_executable, "status", "--porcelain"],
                 cwd=workdir,
                 check=True,
                 capture_output=True,
                 text=True,
+                timeout=5,
             ).stdout.strip()
         )
         return {"commit": commit, "dirty": dirty}
-    except (OSError, subprocess.CalledProcessError):
+    except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
         return {"commit": None, "dirty": None}
+
+
+def _portable_path(path: Path | None, workdir: Path) -> str | None:
+    """Avoid leaking a user's home-directory name into a shared report."""
+
+    if path is None:
+        return None
+    try:
+        return str(path.relative_to(workdir))
+    except ValueError:
+        try:
+            return str(Path("~") / path.relative_to(Path.home()))
+        except ValueError:
+            return str(path)
+
+
+def _sanitize_parameter(value: object, workdir: Path, key: str = "") -> object:
+    """Remove credentials and make local parameter paths portable."""
+
+    sensitive = re.compile(r"(?:password|passwd|secret|token|api[_-]?key|private[_-]?key)", re.I)
+    if sensitive.search(key):
+        return "<redacted>"
+    if isinstance(value, dict):
+        return {
+            str(item_key): _sanitize_parameter(item, workdir, str(item_key))
+            for item_key, item in value.items()
+        }
+    if isinstance(value, (list, tuple)):
+        return [_sanitize_parameter(item, workdir) for item in value]
+    if isinstance(value, Path):
+        return _portable_path(value.expanduser().resolve(), workdir)
+    path_key = re.compile(r"(?:path|dir|root|file|manifest|data|calendar)$", re.I)
+    if isinstance(value, str) and path_key.search(key) and Path(value).expanduser().is_absolute():
+        return _portable_path(Path(value).expanduser().resolve(), workdir)
+    return value
+
+
+def _runtime_state() -> dict[str, object]:
+    """Record a portable dependency fingerprint for reproducible reports."""
+
+    packages: dict[str, str | None] = {}
+    for package in (
+        "stock-backtester",
+        "akshare",
+        "baostock",
+        "numpy",
+        "pandas",
+        "pyarrow",
+        "PyYAML",
+        "requests",
+        "matplotlib",
+    ):
+        try:
+            packages[package] = importlib.metadata.version(package)
+        except importlib.metadata.PackageNotFoundError:
+            packages[package] = None
+    return {
+        "python": platform.python_version(),
+        "implementation": platform.python_implementation(),
+        "system": platform.system(),
+        "machine": platform.machine(),
+        "packages": packages,
+    }
 
 
 def _write_json(path: Path, payload: dict[str, object]) -> None:
@@ -170,7 +241,7 @@ def _plot_equity(
     equity_axis.plot(
         daily["date"],
         daily["benchmark_cumulative_return"],
-        label="Market return",
+        label="Benchmark return",
         linewidth=1.3,
     )
     equity_axis.plot(
@@ -219,7 +290,10 @@ def _attach_benchmark(
     levels = levels[~levels.index.duplicated(keep="last")].sort_index()
     if levels.empty or (levels <= 0).any():
         raise BacktestError("市场基准必须包含至少一个有限正数净值")
-    aligned = levels.reindex(pd.DatetimeIndex(dates)).ffill()
+    requested_dates = pd.DatetimeIndex(dates)
+    if levels.index.min() > requested_dates.min() or levels.index.max() < requested_dates.max():
+        raise BacktestError("市场基准必须覆盖回测的首个和最后一个交易日")
+    aligned = levels.reindex(requested_dates).ffill()
     valid = aligned.dropna()
     if valid.empty:
         raise BacktestError("市场基准与回测日期没有重叠")
@@ -283,18 +357,20 @@ def save_portfolio_backtest(
         Path(research_manifest).expanduser().resolve() if research_manifest else None
     )
     research_version = _load_manifest_version(research_manifest_path, "research_version")
+    workdir = Path.cwd().resolve()
     config: dict[str, object] = {
         "strategy": safe_name,
-        "parameters": strategy_parameters,
+        "parameters": _sanitize_parameter(strategy_parameters, workdir),
         "cost_model": asdict(cost_model),
         "dataset_version": dataset_version,
-        "data_manifest": str(manifest_path) if manifest_path else None,
+        "data_manifest": _portable_path(manifest_path, workdir),
         "signal_dataset_version": signal_dataset_version,
-        "signal_data_manifest": str(signal_manifest_path) if signal_manifest_path else None,
+        "signal_data_manifest": _portable_path(signal_manifest_path, workdir),
         "research_version": research_version,
-        "research_manifest": str(research_manifest_path) if research_manifest_path else None,
+        "research_manifest": _portable_path(research_manifest_path, workdir),
         "created_at": timestamp.isoformat(),
-        "code": _git_state(Path.cwd()),
+        "code": _git_state(workdir),
+        "runtime": _runtime_state(),
         "benchmark": {
             "name": benchmark_name,
             "excess_definition": "strategy normalized equity / benchmark normalized value - 1",

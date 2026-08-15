@@ -36,7 +36,12 @@ def test_reporting_saves_isolated_auditable_run(tmp_path: Path) -> None:
     run_dir = save_portfolio_backtest(
         result,
         strategy_name="double-moving-average",
-        strategy_parameters={"short": 20, "long": 60},
+        strategy_parameters={
+            "short": 20,
+            "long": 60,
+            "api_token": "do-not-persist",
+            "signal_data": str(Path.home() / "private/data"),
+        },
         cost_model=costs,
         output_root=tmp_path / "backtests",
         data_manifest=manifest,
@@ -69,6 +74,10 @@ def test_reporting_saves_isolated_auditable_run(tmp_path: Path) -> None:
     }
     config = json.loads((run_dir / "config.json").read_text(encoding="utf-8"))
     assert config["dataset_version"] == "sha256:test"
+    assert config["parameters"]["api_token"] == "<redacted>"
+    assert config["parameters"]["signal_data"] == "~/private/data"
+    assert config["runtime"]["python"]
+    assert config["runtime"]["packages"]["pandas"] == pd.__version__
     summary = json.loads((run_dir / "summary.json").read_text(encoding="utf-8"))
     assert summary["factor"]["mean_spearman_ic"] == 0.1
     assert summary["benchmark_name"] == "test-market"
@@ -118,3 +127,36 @@ def test_reporting_refuses_to_draw_a_fake_market_line(tmp_path: Path) -> None:
         )
 
     assert not (tmp_path / "missing-benchmark").exists()
+
+
+def test_reporting_requires_benchmark_end_to_end_coverage(tmp_path: Path) -> None:
+    market = pd.DataFrame(
+        {
+            "date": pd.date_range("2024-01-02", periods=3, freq="B"),
+            "symbol": ["000001"] * 3,
+            "open": [10.0] * 3,
+            "high": [10.1] * 3,
+            "low": [9.9] * 3,
+            "close": [10.0] * 3,
+            "volume": [10_000] * 3,
+            "amount": [100_000] * 3,
+        }
+    )
+    targets = pd.DataFrame(
+        {"date": ["2024-01-02"], "symbol": ["000001"], "target_weight": [1.0]}
+    )
+    costs = AShareCostModel(slippage_bps=0)
+    result = run_portfolio_backtest(market, targets, initial_cash=10_000, cost_model=costs)
+    incomplete = pd.Series([1.0, 1.01], index=pd.DatetimeIndex(market["date"][:2]))
+
+    with pytest.raises(BacktestError, match="首个和最后一个交易日"):
+        save_portfolio_backtest(
+            result,
+            strategy_name="incomplete-benchmark",
+            strategy_parameters={},
+            cost_model=costs,
+            output_root=tmp_path,
+            benchmark=incomplete,
+        )
+
+    assert not (tmp_path / "incomplete-benchmark").exists()
